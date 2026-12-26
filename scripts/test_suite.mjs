@@ -268,7 +268,12 @@ const emitEvent = (ev, ...args) => {
   for (const fn of listeners.get(ev) || []) fn(...args)
 }
 
+const TEST_HOST_PLATFORM = process.platform === 'darwin' && process.arch === 'arm64' ? 'darwin' : 'win32'
+const TEST_HOST_ARCH = process.platform === 'darwin' && process.arch === 'arm64' ? 'arm64' : 'x64'
+
 plugin.apply(mockCtx, {
+  _platform: TEST_HOST_PLATFORM,
+  _arch: TEST_HOST_ARCH,
   port: TEST_BRIDGE_PORT,
   petPushPort: TEST_PUSH_PORT,
   authToken: TEST_AUTH_TOKEN,
@@ -378,6 +383,8 @@ check('Reversible ctx.effect teardown closes bridge cleanly', closedCleanly)
     },
   }
   plugin.apply(raceCtx, {
+    _platform: TEST_HOST_PLATFORM,
+    _arch: TEST_HOST_ARCH,
     port: racePort,
     petPushPort: racePushPort,
     authToken: TEST_AUTH_TOKEN,
