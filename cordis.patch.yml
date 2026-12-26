@@ -1,0 +1,4 @@
+# DeepSeek Harness bundle patch: mounts the Moe Little Whale-Girl desktop pet plugin
+- insert:
+    - id: dsh-whale-pet
+      name: 'dsh-whale-pet'

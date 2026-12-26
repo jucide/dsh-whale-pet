@@ -1,0 +1,68 @@
+{
+  "name": "dsh-whale-pet",
+  "version": "1.0.0",
+  "description": "萌化小鲸娘桌面宠物插件 · Ultra-lightweight native macOS Little Whale-Girl desktop pet companion for DeepSeek Harness with live task sync, Quick Chat, and remote approval.",
+  "author": "jucide",
+  "homepage": "https://github.com/jucide/dsh-whale-pet#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jucide/dsh-whale-pet.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jucide/dsh-whale-pet/issues"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "icon": "assets/logo.svg",
+  "type": "module",
+  "main": "lib/index.js",
+  "license": "MIT",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "desktop-pet",
+    "whale-girl",
+    "macos"
+  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./assets/*": "./assets/*"
+  },
+  "files": [
+    "assets",
+    "lib",
+    "native/dist/WhalePet.app",
+    "native/Package.swift",
+    "native/build_native.sh",
+    "native/Scripts",
+    "native/Sources",
+    "scripts",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "bash ./native/build_native.sh",
+    "test": "node ./scripts/test_suite.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ],
+      "platform": "web"
+    }
+  }
+}

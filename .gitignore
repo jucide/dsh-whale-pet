@@ -1,0 +1,7 @@
+# Build intermediates & generated duplicates (keep native/dist/WhalePet.app tracked for zero-build install!)
+native/.build/
+native/Resources/
+node_modules/
+*.tgz
+.DS_Store
+**/.DS_Store
