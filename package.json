@@ -1,7 +1,7 @@
 {
   "name": "dsh-whale-pet",
-  "version": "1.0.0",
-  "description": "萌化小鲸娘桌面宠物插件 · Ultra-lightweight native macOS Little Whale-Girl desktop pet companion for DeepSeek Harness with live task sync, Quick Chat, and remote approval.",
+  "version": "1.1.0",
+  "description": "萌化小鲸娘桌面宠物插件 · Ultra-lightweight cross-platform Little Whale-Girl desktop pet companion for DeepSeek Harness (macOS Apple Silicon native Swift 6 + Windows 10/11 Tauri v2) with live task sync, Quick Chat, and remote approval.",
   "author": "jucide",
   "homepage": "https://github.com/jucide/dsh-whale-pet#readme",
   "repository": {
@@ -12,10 +12,12 @@
     "url": "https://github.com/jucide/dsh-whale-pet/issues"
   },
   "os": [
-    "darwin"
+    "darwin",
+    "win32"
   ],
   "cpu": [
-    "arm64"
+    "arm64",
+    "x64"
   ],
   "icon": "assets/logo.svg",
   "type": "module",
@@ -28,7 +30,9 @@
     "dsh-plugin",
     "desktop-pet",
     "whale-girl",
-    "macos"
+    "macos",
+    "windows",
+    "tauri"
   ],
   "exports": {
     ".": "./lib/index.js",
@@ -52,7 +56,8 @@
   ],
   "scripts": {
     "build": "bash ./native/build_native.sh",
-    "test": "node ./scripts/test_suite.mjs"
+    "sync:desktop": "python3 ./scripts/sync_desktop_assets.py",
+    "test": "node ./scripts/test_desktop_core.mjs && node ./scripts/test_downloader.mjs && node ./scripts/test_suite.mjs && python3 ./scripts/verify_tauri_static.py"
   },
   "dsh": {
     "bundle": {

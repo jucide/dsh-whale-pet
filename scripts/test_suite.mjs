@@ -9,11 +9,27 @@
  */
 
 import assert from 'node:assert/strict'
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import plugin from '../lib/index.js'
+import plugin, { checkPlatformSupport, openDshSchemeSafely } from '../lib/index.js'
+
+function getFreePort() {
+  return new Promise((resolvePort, rejectPort) => {
+    const srv = net.createServer()
+    srv.unref()
+    srv.once('error', rejectPort)
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address()
+      const port = addr.port
+      srv.close((err) => (err ? rejectPort(err) : resolvePort(port)))
+    })
+  })
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
@@ -79,6 +95,32 @@ check('package.json declares dsh.bundle.patch', pkg?.dsh?.bundle?.patch === './c
 check('package.json declares dsh.client & ./client export', pkg?.exports?.['./client'] === './lib/client.js' && pkg?.dsh?.client?.platform === 'web')
 check('lib/client.js exists & calls uiWorkspace.openSession', existsSync(join(ROOT, 'lib', 'client.js')) && readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8').includes('openSession'))
 check('package.json declares icon assets/logo.svg', pkg?.icon === 'assets/logo.svg')
+check('package.json supports darwin/win32 (no linux) & arm64/x64 at v1.1.0',
+  pkg?.version === '1.1.0' &&
+  Array.isArray(pkg?.os) && pkg.os.length === 2 &&
+  pkg.os.includes('darwin') && pkg.os.includes('win32') && !pkg.os.includes('linux') &&
+  Array.isArray(pkg?.cpu) && pkg.cpu.includes('arm64') && pkg.cpu.includes('x64') &&
+  Array.isArray(pkg?.keywords) && !pkg.keywords.includes('linux'))
+check('lib/runtime-downloader.js and lib/release-checksums.json exist',
+  existsSync(join(ROOT, 'lib', 'runtime-downloader.js')) && existsSync(join(ROOT, 'lib', 'release-checksums.json')))
+check('lib/index.js rejects Intel Mac (darwin/x64) early with clear Chinese notice',
+  checkPlatformSupport('darwin', 'x64').supported === false &&
+  checkPlatformSupport('darwin', 'x64').message.includes('Apple Silicon'))
+check('lib/index.js rejects Linux (linux/x64) as unsupported-platform',
+  checkPlatformSupport('linux', 'x64').supported === false &&
+  checkPlatformSupport('linux', 'x64').kind === 'unsupported-platform' &&
+  checkPlatformSupport('linux', 'x64').message.includes('linux/x64'))
+{
+  const intelWarnings = []
+  let intelEffects = 0
+  plugin.apply({ logger: { warn: (m) => intelWarnings.push(m) }, on() {}, inject() {}, effect() { intelEffects++ } }, { _platform: 'darwin', _arch: 'x64' })
+  check('apply() exits early on darwin/x64 without starting bridge or GUI', intelEffects === 0 && intelWarnings.length === 1)
+
+  const linuxWarnings = []
+  let linuxEffects = 0
+  plugin.apply({ logger: { warn: (m) => linuxWarnings.push(m) }, on() {}, inject() {}, effect() { linuxEffects++ } }, { _platform: 'linux', _arch: 'x64' })
+  check('apply() exits early on linux/x64 without starting bridge or GUI', linuxEffects === 0 && linuxWarnings.length === 1)
+}
 check('cordis.patch.yml exists', existsSync(join(ROOT, 'cordis.patch.yml')))
 check('assets/logo.svg exists', existsSync(join(ROOT, 'assets', 'logo.svg')))
 check('assets/pets-preview.png exists', existsSync(join(ROOT, 'assets', 'pets-preview.png')))
@@ -102,8 +144,7 @@ for (const skin of ['whale-chan', 'sakura-whale', 'starlight-whale', 'snow-belug
 }
 
 console.log('\n== 3. Cordis Plugin Bridge, Subagent Filtering, Quick Chat & Approval Flow ==')
-const TEST_BRIDGE_PORT = 47929
-const TEST_PUSH_PORT = 47930
+const TEST_BRIDGE_PORT = await getFreePort()
 const TEST_AUTH_TOKEN = 'test-whale-secret-token-256bit-0123456789abcdef0123456789abcdef'
 const AUTH_HDR = { 'X-Whale-Token': TEST_AUTH_TOKEN }
 
@@ -118,7 +159,8 @@ const mockPetServer = http.createServer((req, res) => {
     res.end('{"ok":true}')
   })
 })
-await new Promise((r) => mockPetServer.listen(TEST_PUSH_PORT, '127.0.0.1', r))
+await new Promise((r) => mockPetServer.listen(0, '127.0.0.1', r))
+const TEST_PUSH_PORT = mockPetServer.address().port
 
 // Mock Cordis Context mirroring DeepSeek Harness 0.3.x / 0.4.x runtime
 const listeners = new Map()
@@ -141,6 +183,14 @@ const mockSessions = [
     updatedAt: Date.now() - 1000,
     running: true,
     blank: false,
+  },
+  {
+    sessionId: 'sess-win-1',
+    updatedAt: Date.now() - 8000,
+    running: false,
+    blank: false,
+    cwd: 'C:\\Users\\alice\\demo-repo',
+    projections: { values: { sessionTitle: { title: 'Windows 工作区测试' } } },
   },
 ]
 
@@ -234,7 +284,7 @@ const unauthQc = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/quick-chat', { p
 check('Rejects unauthenticated POST /api/quick-chat with 401', unauthQc.status === 401)
 const csrfQc = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/quick-chat', { prompt: 'evil' }, { ...AUTH_HDR, Origin: 'https://evil.example' })
 check('Blocks browser Origin CSRF/RCE with 403', csrfQc.status === 403)
-const rebindQc = await httpJson(TEST_BRIDGE_PORT, 'GET', '/api/state', null, { ...AUTH_HDR, Host: 'evil.example:47929' })
+const rebindQc = await httpJson(TEST_BRIDGE_PORT, 'GET', '/api/state', null, { ...AUTH_HDR, Host: `evil.example:${TEST_BRIDGE_PORT}` })
 check('Blocks DNS-rebinding Host header with 403', rebindQc.status === 403)
 const badUrl = await httpJson(TEST_BRIDGE_PORT, 'GET', '//foo:bar', null, AUTH_HDR)
 check('Rejects malformed URL //foo:bar with 400 (no host crash)', badUrl.status === 400)
@@ -246,6 +296,8 @@ const main1 = state1.json.sessions.find((s) => s.id === 'sess-main-1')
 check('Keeps parent running when child subagent is running (never premature completion)',
   main1?.status === 'running' && main1?.subtitle?.includes('子任务运行中（1 个）'),
   `${main1?.status} / ${main1?.subtitle}`)
+const win1 = state1.json.sessions.find((s) => s.id === 'sess-win-1')
+check('Windows backslash cwd extracts workspaceName demo-repo', win1?.workspaceName === 'demo-repo', win1?.workspaceName)
 
 // Emit live session/event turn/start + tool/call + turn/end
 emitEvent('session/event', { id: 'sess-main-1', header: { meta: {} } }, { type: 'turn/start', data: {} })
@@ -305,6 +357,221 @@ try {
   closedCleanly = true
 }
 check('Reversible ctx.effect teardown closes bridge cleanly', closedCleanly)
+
+// Test server.listen teardown race: dispose immediately after apply() before listen callback fires
+{
+  const racePort = await getFreePort()
+  const racePushPort = await getFreePort()
+  const raceDisposers = []
+  const raceLogs = []
+  const raceCtx = {
+    logger: {
+      info(m) { raceLogs.push(String(m)) },
+      warn() {},
+      error() {},
+    },
+    on() {},
+    inject() {},
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') raceDisposers.push(d)
+    },
+  }
+  plugin.apply(raceCtx, {
+    port: racePort,
+    petPushPort: racePushPort,
+    authToken: TEST_AUTH_TOKEN,
+    autoLaunchNative: true,
+  })
+  for (const d of raceDisposers) d()
+  await new Promise((r) => setTimeout(r, 120))
+  let raceClosed = false
+  try {
+    await httpJson(racePort, 'GET', '/api/health')
+  } catch {
+    raceClosed = true
+  }
+  check('Immediate teardown after apply() races safely with server.listen',
+    raceClosed && !raceLogs.some((m) => m.includes('bridge listening')))
+}
+
+// Test win32 graceful POST /shutdown (with valid X-Whale-Token) and 400ms SIGTERM fallback
+{
+  const runWin32TeardownCase = async (ignoreShutdown) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-shutdown-test-'))
+    const readyFile = join(tmpDir, 'ready.txt')
+    const outcomeFile = join(tmpDir, 'outcome.txt')
+    const childJsPath = join(tmpDir, 'mock-pet.mjs')
+    const mockChildJs = `
+import http from 'node:http';
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const pushIdx = args.indexOf('--push-port');
+const pushPort = Number(args[pushIdx + 1]);
+const token = process.env.DSH_WHALE_PET_TOKEN || '';
+const ignoreShutdown = ${JSON.stringify(ignoreShutdown)};
+const srv = http.createServer((req, res) => {
+  if (req.method === 'POST' && req.url === '/shutdown') {
+    if (ignoreShutdown) {
+      res.writeHead(500);
+      res.end('ignored');
+      return;
+    }
+    const hdr = req.headers['x-whale-token'] || '';
+    writeFileSync(${JSON.stringify(outcomeFile)}, hdr === token ? 'shutdown-ok' : 'shutdown-bad-token');
+    res.writeHead(200);
+    res.end('ok');
+    srv.close(() => process.exit(0));
+    return;
+  }
+  res.writeHead(200);
+  res.end('ok');
+});
+process.on('SIGTERM', () => {
+  writeFileSync(${JSON.stringify(outcomeFile)}, 'sigterm-ok');
+  try { srv.close(); } catch {}
+  process.exit(0);
+});
+srv.listen(pushPort, '127.0.0.1', () => {
+  writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+});
+`
+    writeFileSync(childJsPath, mockChildJs)
+    const mockExe = Buffer.from(`#!/bin/sh\nexec "${process.execPath}" "${childJsPath}" "$@"\n`)
+    const mockHash = createHash('sha256').update(mockExe).digest('hex')
+    const cacheRoot = join(tmpDir, 'cache')
+    const versionDir = join(cacheRoot, `v${pkg.version}`)
+    mkdirSync(versionDir, { recursive: true })
+    const cachedExePath = join(versionDir, 'whale-pet-win32-x64.exe')
+    writeFileSync(cachedExePath, mockExe)
+    // win32 downloader intentionally skips chmod(0o755); pre-seed +x cached binary so POSIX mock runs cleanly
+    chmodSync(cachedExePath, 0o755)
+    const assetServer = http.createServer((req, res) => {
+      if (req.url === `/v${pkg.version}/SHA256SUMS.txt`) {
+        res.writeHead(200)
+        res.end(`${mockHash}  whale-pet-win32-x64.exe\n`)
+        return
+      }
+      if (req.url === `/v${pkg.version}/whale-pet-win32-x64.exe`) {
+        res.writeHead(200, { 'Content-Length': mockExe.length })
+        res.end(mockExe)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((r) => assetServer.listen(0, '127.0.0.1', r))
+    const assetPort = assetServer.address().port
+    const bridgePort = await getFreePort()
+    const pushPort = await getFreePort()
+    const savedEnv = {
+      DSH_WHALE_PET_RELEASE_BASE_URL: process.env.DSH_WHALE_PET_RELEASE_BASE_URL,
+      DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK: process.env.DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK,
+      DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS: process.env.DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS,
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      http_proxy: process.env.http_proxy,
+      https_proxy: process.env.https_proxy,
+    }
+    process.env.DSH_WHALE_PET_RELEASE_BASE_URL = `http://127.0.0.1:${assetPort}`
+    process.env.DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK = '1'
+    process.env.DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS = '1'
+    delete process.env.HTTP_PROXY
+    delete process.env.HTTPS_PROXY
+    delete process.env.http_proxy
+    delete process.env.https_proxy
+    const localDisposers = []
+    try {
+      const fakeCtx = {
+        logger: { info() {}, warn() {}, error() {} },
+        on() {},
+        inject() {},
+        effect(fn) {
+          const d = fn()
+          if (typeof d === 'function') localDisposers.push(d)
+        },
+      }
+      plugin.apply(fakeCtx, {
+        _platform: 'win32',
+        _arch: 'x64',
+        port: bridgePort,
+        petPushPort: pushPort,
+        authToken: TEST_AUTH_TOKEN,
+        cacheRoot,
+        autoLaunchNative: true,
+      })
+      const readyDeadline = Date.now() + 5000
+      while (!existsSync(readyFile) && Date.now() < readyDeadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.equal(existsSync(readyFile), true, 'Mock pet child failed to become ready')
+      const t0 = Date.now()
+      for (const d of localDisposers) d()
+      const outcomeDeadline = Date.now() + 3000
+      while (!existsSync(outcomeFile) && Date.now() < outcomeDeadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const elapsed = Date.now() - t0
+      const outcome = existsSync(outcomeFile) ? readFileSync(outcomeFile, 'utf8').trim() : 'missing'
+      return { outcome, elapsed }
+    } finally {
+      for (const d of localDisposers) try { d() } catch {}
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      assetServer.closeAllConnections?.()
+      await new Promise((r) => assetServer.close(() => r()))
+      await new Promise((r) => setTimeout(r, 50))
+      try { rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+    }
+  }
+
+  const graceful = await runWin32TeardownCase(false)
+  check('win32 teardown sends POST /shutdown with valid X-Whale-Token',
+    graceful.outcome === 'shutdown-ok', `${graceful.outcome} in ${graceful.elapsed}ms`)
+
+  const fallback = await runWin32TeardownCase(true)
+  check('win32 teardown falls back to SIGTERM after ~400ms when /shutdown ignored',
+    fallback.outcome === 'sigterm-ok' && fallback.elapsed >= 300 && fallback.elapsed < 2500,
+    `${fallback.outcome} in ${fallback.elapsed}ms`)
+}
+
+// Test openDshSchemeSafely (win32 disposed guard + linux no-op)
+{
+  const shimDir = mkdtempSync(join(tmpdir(), 'dsh-scheme-test-'))
+  const mimeLog = join(shimDir, 'mime.log')
+  const openLog = join(shimDir, 'open.log')
+  const xdgMimePath = join(shimDir, 'xdg-mime')
+  const xdgOpenPath = join(shimDir, 'xdg-open')
+  writeFileSync(xdgMimePath, `#!/bin/sh\necho "$@" >> "${mimeLog}"\necho "deepseek-harness.desktop"\nexit 0\n`)
+  writeFileSync(xdgOpenPath, `#!/bin/sh\necho "$@" >> "${openLog}"\nexit 0\n`)
+  chmodSync(xdgMimePath, 0o755)
+  chmodSync(xdgOpenPath, 0o755)
+  const prevPath = process.env.PATH
+  process.env.PATH = `${shimDir}:${prevPath || ''}`
+  try {
+    let win32Threw = false
+    let disposedCalls = 0
+    try {
+      openDshSchemeSafely('win32', () => { disposedCalls++; return true })
+    } catch {
+      win32Threw = true
+    }
+    check('openDshSchemeSafely(win32, () => true) skips spawn cleanly',
+      !win32Threw && disposedCalls === 1)
+
+    openDshSchemeSafely('linux', () => false)
+    await new Promise((r) => setTimeout(r, 100))
+    check('openDshSchemeSafely(linux) is a no-op (does not spawn xdg-mime/xdg-open)',
+      !existsSync(mimeLog) && !existsSync(openLog))
+  } finally {
+    process.env.PATH = prevPath
+    try { rmSync(shimDir, { recursive: true, force: true }) } catch {}
+  }
+}
+
+mockPetServer.closeAllConnections?.()
 mockPetServer.close()
 
 console.log(`\nSUMMARY: ${passed} passed, ${failed} failed`)

@@ -1,7 +1,15 @@
-# Build intermediates & generated duplicates (keep native/dist/WhalePet.app tracked for zero-build install!)
+# Build intermediates & generated duplicates (keep native/dist/WhalePet.app and desktop/src-tauri/icons tracked for zero-build install!)
 native/.build/
 native/Resources/
+desktop/ui/sprites/
+desktop/src-tauri/target/
+desktop/dist/
 node_modules/
 *.tgz
+.worktrees/
+.superpowers/
+__pycache__/
+**/__pycache__/
+*.pyc
 .DS_Store
 **/.DS_Store

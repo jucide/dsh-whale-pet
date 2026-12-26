@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DeepSeek 小鲸娘 · 设置</title>
+    <link rel="stylesheet" href="./styles/settings.css" />
+  </head>
+  <body>
+    <main class="settings-container">
+      <header class="settings-header">
+        <canvas id="header-preview-canvas" width="192" height="208"></canvas>
+        <div class="header-text">
+          <h1>DeepSeek 小鲸娘 · dsh-whale-pet</h1>
+          <p id="header-subtitle">DeepSeek Harness 跨平台桌面宠物插件 · 快捷对话 Alt+Shift+Space</p>
+        </div>
+      </header>
+
+      <section class="group-box">
+        <h2 class="group-title">萌化小鲸娘皮肤与自定义图集（兼容 V1 / V2 / V3）</h2>
+        <div id="pet-grid" class="pet-grid"></div>
+        <div class="button-row">
+          <button id="import-file-btn" class="btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            导入图集文件（PNG / WebP）
+          </button>
+          <button id="import-dir-btn" class="btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              <line x1="12" y1="11" x2="12" y2="17" />
+              <line x1="9" y1="14" x2="15" y2="14" />
+            </svg>
+            导入图集文件夹
+          </button>
+          <button id="open-pets-dir-btn" class="btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+            打开图集目录
+          </button>
+        </div>
+        <p id="import-message" class="status-msg ok hidden"></p>
+        <p id="import-error" class="status-msg err hidden"></p>
+      </section>
+
+      <section class="group-box">
+        <h2 class="group-title">外观与互动行为</h2>
+
+        <div class="slider-block">
+          <div class="slider-label-row">
+            <label for="slider-mascot-width">小鲸娘尺寸</label>
+            <span id="value-mascot-width" class="slider-value">112 px</span>
+          </div>
+          <input id="slider-mascot-width" type="range" min="80" max="224" step="4" value="112" />
+        </div>
+
+        <div class="slider-block">
+          <div class="slider-label-row">
+            <label for="slider-glass-opacity">液态毛玻璃不透明度（越小越通透）</label>
+            <span id="value-glass-opacity" class="slider-value">24%</span>
+          </div>
+          <input id="slider-glass-opacity" type="range" min="0.05" max="0.65" step="0.02" value="0.24" />
+        </div>
+
+        <div class="slider-block">
+          <div class="slider-label-row">
+            <span>显示模式</span>
+          </div>
+          <div id="visibility-segmented" class="segmented-control" role="radiogroup" aria-label="显示模式">
+            <button type="button" class="seg-btn" data-mode="always">常驻桌面</button>
+            <button type="button" class="seg-btn" data-mode="on-demand">按需唤出 (Alt+Shift+Space)</button>
+            <button type="button" class="seg-btn" data-mode="hidden">已隐藏</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <span>16 方向实时眼神追踪（注视鼠标光标）</span>
+            <span class="toggle-switch">
+              <input id="toggle-gaze" type="checkbox" checked />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>待机轻微漂浮动画（Gentle Float）</span>
+            <span class="toggle-switch">
+              <input id="toggle-float" type="checkbox" checked />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>鼠标悬停时欢快跳跃</span>
+            <span class="toggle-switch">
+              <input id="toggle-hover-jump" type="checkbox" checked />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>鼠标远离时淡化底部控制胶囊</span>
+            <span class="toggle-switch">
+              <input id="toggle-autohide-pill" type="checkbox" />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>拖拽抛掷惯性物理与反弹</span>
+            <span class="toggle-switch">
+              <input id="toggle-throw" type="checkbox" checked />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>拖至屏幕左右边缘自动吸附收起（Edge Stash）</span>
+            <span class="toggle-switch">
+              <input id="toggle-edge-stash" type="checkbox" checked />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>状态切换音效提醒（就绪 / 等待 / 报错）</span>
+            <span class="toggle-switch">
+              <input id="toggle-sound" type="checkbox" checked />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+        </div>
+      </section>
+
+      <section class="group-box">
+        <h2 class="group-title">DeepSeek Harness 插件桥接与动作预览</h2>
+
+        <div class="bridge-row">
+          <span id="bridge-status" class="bridge-status waiting">等待 DeepSeek Harness 插件宿主连接（端口 47829）</span>
+          <button id="open-dsh-btn" class="btn btn-sm" type="button">唤起 DeepSeek Harness</button>
+        </div>
+
+        <div class="bridge-row">
+          <span id="client-status" class="bridge-status muted">免授权原生会话跳转：待前端页面就绪后自动直连（无需系统权限）</span>
+        </div>
+
+        <div id="wayland-note" class="wayland-note hidden">
+          检测到当前为纯 Wayland 会话：全局光标眼神追踪、精确绝对定位、点击穿透及部分全局快捷键受 Wayland 安全协议限制已优雅降级。如需完整 1:1 体验，建议启用 XWayland（设置 <code>DISPLAY</code>）或切换到 X11 会话。
+        </div>
+
+        <div class="divider"></div>
+
+        <p class="preview-label">一键预览小鲸娘全部动作与审核弹窗：</p>
+        <div class="chip-row">
+          <button class="btn btn-sm" type="button" data-preview="idle">待机</button>
+          <button class="btn btn-sm" type="button" data-preview="waving">打招呼</button>
+          <button class="btn btn-sm" type="button" data-preview="running">执行中</button>
+          <button class="btn btn-sm" type="button" data-preview="approval">模拟审核</button>
+          <button class="btn btn-sm" type="button" data-preview="review">已完成</button>
+          <button class="btn btn-sm" type="button" data-preview="failed">报错</button>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./js/settings-app.js"></script>
+  </body>
+</html>

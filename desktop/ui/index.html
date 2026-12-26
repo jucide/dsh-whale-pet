@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DeepSeek 小鲸娘</title>
+    <link rel="stylesheet" href="./styles/overlay.css" />
+  </head>
+  <body>
+    <main id="overlay-root" data-expand="up">
+      <section id="auxiliary-surfaces">
+        <div id="approval-banner" class="surface-card glass-surface glass-orange hidden"></div>
+
+        <div id="activity-stack" class="surface-card glass-surface hidden">
+          <header class="stack-header">
+            <span id="stack-conn-dot" class="stack-conn-dot"></span>
+            <span class="stack-title">DeepSeek Harness 活动</span>
+            <span id="stack-conn-pill" class="stack-conn-pill hidden">插件已直连</span>
+            <span id="stack-header-spacer" class="stack-header-spacer"></span>
+            <button id="stack-refresh-btn" class="icon-btn" type="button" title="刷新会话" aria-label="刷新会话">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+            </button>
+            <button id="stack-close-btn" class="icon-btn" type="button" title="收起" aria-label="收起">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <line x1="6" y1="6" x2="18" y2="18" />
+                <line x1="18" y1="6" x2="6" y2="18" />
+              </svg>
+            </button>
+          </header>
+          <div id="stack-empty" class="stack-empty">
+            <div class="stack-empty-title">暂无活跃任务</div>
+            <div id="stack-empty-sub" class="stack-empty-sub">点击左下角图标或按 Alt+Shift+Space 随时发起新任务</div>
+          </div>
+          <div id="stack-list" class="stack-list hidden"></div>
+        </div>
+
+        <div id="quick-chat" class="surface-card glass-surface hidden">
+          <div id="qc-attachments" class="hidden"></div>
+          <textarea
+            id="qc-input"
+            rows="1"
+            placeholder="向 DeepSeek Harness 发送指令… (Enter 发送)"
+          ></textarea>
+          <div id="qc-feedback" class="hidden"></div>
+          <div class="qc-toolbar">
+            <button id="qc-appshot-btn" class="qc-tool-btn" type="button" title="截取屏幕区域附带到对话 (Appshot)" aria-label="截取屏幕区域">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+            </button>
+            <button id="qc-attach-btn" class="qc-tool-btn" type="button" title="附加本地文件" aria-label="附加本地文件">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+              </svg>
+            </button>
+            <span class="qc-spacer"></span>
+            <button id="qc-close-btn" class="icon-btn" type="button" title="关闭" aria-label="关闭">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <line x1="6" y1="6" x2="18" y2="18" />
+                <line x1="18" y1="6" x2="6" y2="18" />
+              </svg>
+            </button>
+            <button id="qc-send-btn" type="button" title="发送" aria-label="发送" disabled>
+              <svg id="qc-send-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="12" y1="19" x2="12" y2="5" />
+                <polyline points="6 11 12 5 18 11" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section id="pet-and-pill-stack">
+        <div id="pet-anchor" class="pet-anchor">
+          <div id="pet-mascot" title="点击展开活动 · 拖拽移动 · 双击唤起 DeepSeek Harness · 右键设置">
+            <div id="pet-canvas-wrap" class="pet-canvas-wrap">
+              <div class="pet-ground-shadow"></div>
+              <canvas id="sprite-canvas" width="192" height="208"></canvas>
+            </div>
+            <div id="status-dot" class="hidden"></div>
+            <div id="file-drop-ring" class="hidden">
+              <span class="drop-label">松手附带文件</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="pill-anchor" class="pill-anchor">
+          <div id="mini-pill" class="glass-surface">
+            <button id="pill-chat-btn" class="pill-btn" type="button" title="快捷对话 (Alt+Shift+Space)" aria-label="快捷对话">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+            </button>
+            <span class="pill-divider"></span>
+            <button id="pill-activity-btn" class="pill-btn" type="button" title="展开活动通知" aria-label="活动通知">
+              <span id="pill-activity-badge" class="pill-badge hidden"></span>
+              <svg id="pill-activity-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 15 12 9 18 15" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="context-menu" class="glass-surface hidden">
+          <button id="ctx-settings-btn" class="ctx-btn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+            </svg>
+            <span>设置</span>
+          </button>
+          <button id="ctx-hide-btn" class="ctx-btn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.8 21.8 0 0 1 5.06-5.94" />
+              <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-3.17 4.41" />
+              <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+              <line x1="1" y1="1" x2="23" y2="23" />
+            </svg>
+            <span>隐藏迷你界面</span>
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./js/overlay-app.js"></script>
+  </body>
+</html>

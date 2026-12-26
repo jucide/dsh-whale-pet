@@ -1,0 +1,10 @@
+{
+  "identifier": "default",
+  "description": "Minimal permissions for the transparent main overlay and lazily created settings window.",
+  "windows": ["main", "settings"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-start-dragging"
+  ]
+}

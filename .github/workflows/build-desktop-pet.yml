@@ -1,0 +1,187 @@
+name: Build Desktop Pet
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test-node:
+    name: Node Tests & Static Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Sync desktop sprites and icons
+        run: python3 scripts/sync_desktop_assets.py
+
+      - name: Run desktop core logic tests
+        run: node scripts/test_desktop_core.mjs
+
+      - name: Run runtime downloader tests
+        run: node scripts/test_downloader.mjs
+
+      - name: Run Cordis plugin test suite
+        run: node scripts/test_suite.mjs
+
+      - name: Run Tauri cross-file static verifier
+        run: python3 scripts/verify_tauri_static.py
+
+  build-desktop:
+    name: Build (${{ matrix.asset }})
+    needs: test-node
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: whale-pet-win32-x64.exe
+            bin_name: whale-pet.exe
+            optional: false
+          - os: windows-11-arm
+            asset: whale-pet-win32-arm64.exe
+            bin_name: whale-pet.exe
+            optional: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Sync desktop sprites and icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+            python3 scripts/sync_desktop_assets.py
+          else
+            python scripts/sync_desktop_assets.py
+          fi
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Stage and verify release artifact
+        shell: bash
+        env:
+          BIN_NAME: ${{ matrix.bin_name }}
+          ASSET_NAME: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-out
+          SRC="desktop/src-tauri/target/release/${BIN_NAME}"
+          DST="dist-out/${ASSET_NAME}"
+          test -f "${SRC}"
+          cp "${SRC}" "${DST}"
+          SIZE="$(wc -c < "${DST}" | tr -d '[:space:]')"
+          echo "Built ${DST}: ${SIZE} bytes"
+          test "${SIZE}" -gt 1048576
+          ls -lh dist-out/
+
+      - name: Upload built binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist-out/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify release tag and manifest version parity
+        shell: bash
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAURI_VER="$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")"
+          CARGO_VER="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('desktop/src-tauri/Cargo.toml').read_text(encoding='utf-8'))['package']['version'])")"
+          EXPECTED_TAG="v${PKG_VER}"
+          echo "Tag: ${GITHUB_REF_NAME} | package.json: ${PKG_VER} | Cargo.toml: ${CARGO_VER} | tauri.conf.json: ${TAURI_VER}"
+          test "${GITHUB_REF_NAME}" = "${EXPECTED_TAG}"
+          test "${CARGO_VER}" = "${PKG_VER}"
+          test "${TAURI_VER}" = "${PKG_VER}"
+
+      - name: Download built desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: whale-pet-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test -s whale-pet-win32-x64.exe
+          sha256sum whale-pet-win32-*.exe | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          ls -lh
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+
+      - name: Upload binaries and checksums to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
