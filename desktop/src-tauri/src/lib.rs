@@ -325,7 +325,7 @@ fn perform_shutdown(app: &AppHandle) {
     state.bridge.shutdown();
     if let Ok(mut lock) = state.instance_lock.lock() {
         lock.take();
-    }
+    };
 }
 
 fn handle_tray_menu_event(app: &AppHandle, id: &str) {

@@ -185,7 +185,7 @@ pub fn inspect_image_version_from_file(path: &Path) -> Option<PetSpriteVersion> 
     if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_SPRITE_BYTES {
         return None;
     }
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let mut buf = Vec::with_capacity(64);
     file.take(64).read_to_end(&mut buf).ok()?;
     inspect_image_version_from_bytes(&buf)
