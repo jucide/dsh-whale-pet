@@ -444,22 +444,23 @@ srv.listen(pushPort, '127.0.0.1', () => {
 });
 `
     writeFileSync(childJsPath, mockChildJs)
+    const testVer = '0.0.0-test'
     const mockExe = Buffer.from(`#!/bin/sh\nexec "${process.execPath}" "${childJsPath}" "$@"\n`)
     const mockHash = createHash('sha256').update(mockExe).digest('hex')
     const cacheRoot = join(tmpDir, 'cache')
-    const versionDir = join(cacheRoot, `v${pkg.version}`)
+    const versionDir = join(cacheRoot, `v${testVer}`)
     mkdirSync(versionDir, { recursive: true })
     const cachedExePath = join(versionDir, 'whale-pet-win32-x64.exe')
     writeFileSync(cachedExePath, mockExe)
     // win32 downloader intentionally skips chmod(0o755); pre-seed +x cached binary so POSIX mock runs cleanly
     chmodSync(cachedExePath, 0o755)
     const assetServer = http.createServer((req, res) => {
-      if (req.url === `/v${pkg.version}/SHA256SUMS.txt`) {
+      if (req.url === `/v${testVer}/SHA256SUMS.txt`) {
         res.writeHead(200)
         res.end(`${mockHash}  whale-pet-win32-x64.exe\n`)
         return
       }
-      if (req.url === `/v${pkg.version}/whale-pet-win32-x64.exe`) {
+      if (req.url === `/v${testVer}/whale-pet-win32-x64.exe`) {
         res.writeHead(200, { 'Content-Length': mockExe.length })
         res.end(mockExe)
         return
@@ -501,6 +502,7 @@ srv.listen(pushPort, '127.0.0.1', () => {
       plugin.apply(fakeCtx, {
         _platform: 'win32',
         _arch: 'x64',
+        _version: testVer,
         port: bridgePort,
         petPushPort: pushPort,
         authToken: TEST_AUTH_TOKEN,

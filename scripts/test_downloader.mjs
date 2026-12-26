@@ -197,6 +197,17 @@ try {
     assert.equal(resolvePinnedSha256('1.1.0', 'whale-pet-win32-x64.exe', { releases: data.releases }), null)
   })
 
+  await runTest('shipped lib/release-checksums.json pins official v1.1.0 Windows x64 and arm64 SHA-256 digests', () => {
+    assert.equal(
+      resolvePinnedSha256('1.1.0', 'whale-pet-win32-x64.exe'),
+      '55065f77cbce654a9556abe066c7bd9f8c4dc8ec029dc59164e92b8b4cca7274',
+    )
+    assert.equal(
+      resolvePinnedSha256('1.1.0', 'whale-pet-win32-arm64.exe'),
+      'e6eedb84b9d8eebcc8774c19b2fd67086408ad3de314a7b79b06a38834690cfd',
+    )
+  })
+
   await runTest('verifyFileSha256 validates regular file and rejects symlinks/wrong hash', async () => {
     const dir = trackedTmp('dsh-verify-')
     const file = join(dir, 'bin')
@@ -544,12 +555,12 @@ try {
     const hash = sha256Hex(payload)
     let hits = 0
     const server = http.createServer((req, res) => {
-      if (req.url === '/v1.1.0/SHA256SUMS.txt') {
+      if (req.url === '/v0.0.0-test/SHA256SUMS.txt') {
         res.writeHead(200)
         res.end(`${hash}  whale-pet-win32-x64.exe\n`)
         return
       }
-      if (req.url === '/v1.1.0/whale-pet-win32-x64.exe') {
+      if (req.url === '/v0.0.0-test/whale-pet-win32-x64.exe') {
         hits++
         setTimeout(() => {
           res.writeHead(200, { 'Content-Length': payload.length })
@@ -565,7 +576,7 @@ try {
       const pkgRoot = trackedTmp('dsh-pkg-')
       const cacheRoot = trackedTmp('dsh-cache-')
       const opts = {
-        version: '1.1.0',
+        version: '0.0.0-test',
         platform: 'win32',
         arch: 'x64',
         pkgRoot,
@@ -591,12 +602,12 @@ try {
     const hash = sha256Hex(payload)
     let hits = 0
     const server = http.createServer((req, res) => {
-      if (req.url === '/v1.1.0/SHA256SUMS.txt') {
+      if (req.url === '/v0.0.0-test/SHA256SUMS.txt') {
         res.writeHead(200)
         res.end(`${hash}  whale-pet-win32-x64.exe\n`)
         return
       }
-      if (req.url === '/v1.1.0/whale-pet-win32-x64.exe') {
+      if (req.url === '/v0.0.0-test/whale-pet-win32-x64.exe') {
         hits++
         const currentHit = hits
         if (currentHit === 1) {
@@ -616,7 +627,7 @@ try {
       const pkgRoot = trackedTmp('dsh-pkg-')
       const cacheRoot = trackedTmp('dsh-cache-')
       const opts = {
-        version: '1.1.0',
+        version: '0.0.0-test',
         platform: 'win32',
         arch: 'x64',
         pkgRoot,
@@ -1082,7 +1093,7 @@ try {
     const hash = sha256Hex(payload)
     let releaseResponse = null
     const server = http.createServer((req, res) => {
-      if (req.url === '/v1.1.0/SHA256SUMS.txt') {
+      if (req.url === '/v0.0.0-test/SHA256SUMS.txt') {
         res.writeHead(200)
         res.end(`${hash}  whale-pet-win32-x64.exe\n`)
         return
@@ -1099,7 +1110,7 @@ try {
       const ac1 = new AbortController()
       const ac2 = new AbortController()
       const opts = {
-        version: '1.1.0',
+        version: '0.0.0-test',
         platform: 'win32',
         arch: 'x64',
         pkgRoot,
@@ -1277,12 +1288,12 @@ try {
     let delayedRes = null
     let binaryRequested = false
     const server = http.createServer((req, res) => {
-      if (req.url === '/v1.1.0/SHA256SUMS.txt') {
+      if (req.url === '/v0.0.0-test/SHA256SUMS.txt') {
         res.writeHead(200)
         res.end(`${mockHash}  whale-pet-win32-x64.exe\n`)
         return
       }
-      if (req.url === '/v1.1.0/whale-pet-win32-x64.exe') {
+      if (req.url === '/v0.0.0-test/whale-pet-win32-x64.exe') {
         binaryRequested = true
         delayedRes = () => {
           res.writeHead(200, { 'Content-Length': mockExe.length })
@@ -1318,6 +1329,7 @@ try {
       plugin.apply(fakeCtx, {
         _platform: 'win32',
         _arch: 'x64',
+        _version: '0.0.0-test',
         port: bridgePort,
         petPushPort: pushPort,
         cacheRoot,
