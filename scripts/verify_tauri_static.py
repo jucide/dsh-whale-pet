@@ -1307,7 +1307,7 @@ def main() -> int:
             "concurrency:",
             "cancel-in-progress:",
             "test-macos:",
-            "macos-14",
+            "macos-latest",
             "x86_64-pc-windows-msvc",
             "aarch64-pc-windows-msvc",
             "Verify release tag and manifest version parity",

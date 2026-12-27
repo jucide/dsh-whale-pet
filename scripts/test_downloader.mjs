@@ -24,7 +24,7 @@ import https from 'node:https'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   OFFICIAL_RELEASE_BASE,
@@ -38,6 +38,28 @@ import plugin, { checkPlatformSupport } from '../lib/index.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
+const DOWNLOADER_MODULE_URL = pathToFileURL(join(ROOT, 'lib', 'runtime-downloader.js')).href
+
+function makeSymlink(target, linkPath, isDir = false) {
+  if (process.platform === 'win32') {
+    symlinkSync(target, linkPath, isDir ? 'junction' : 'file')
+  } else {
+    symlinkSync(target, linkPath)
+  }
+}
+
+function resolveOpensslBin() {
+  const candidates = process.platform === 'win32'
+    ? ['openssl', 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe', 'C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe']
+    : ['openssl']
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, ['version'], { stdio: 'ignore' })
+      return bin
+    } catch {}
+  }
+  return null
+}
 
 // Ensure ambient sandbox/host proxy variables do not hijack loopback mock servers
 for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy']) {
@@ -213,7 +235,7 @@ try {
     const file = join(dir, 'bin')
     const link = join(dir, 'bin-link')
     writeFileSync(file, 'hello-whale')
-    symlinkSync(file, link)
+    makeSymlink(file, link, false)
     const h = sha256Hex('hello-whale')
     assert.equal(await verifyFileSha256(file, h), true)
     assert.equal(await verifyFileSha256(file, h.toUpperCase()), true)
@@ -232,7 +254,7 @@ try {
     const realBin = join(trackedTmp('dsh-outside-'), 'evil')
     writeFileSync(realBin, 'outside')
     const symAsset = join(distDir, 'whale-pet-win32-x64.exe')
-    symlinkSync(realBin, symAsset)
+    makeSymlink(realBin, symAsset, false)
 
     const badRes = await ensureDesktopPetBinary({
       version: '1.1.0',
@@ -527,12 +549,12 @@ try {
       }
       // 1) cacheRoot itself is a symlink
       const symCache = join(trackedTmp('dsh-sym-parent-'), 'bin')
-      symlinkSync(realTarget, symCache)
+      makeSymlink(realTarget, symCache, true)
       assert.equal((await ensureDesktopPetBinary({ ...common, cacheRoot: symCache })).ok, false)
 
       // 2) versionDir is a symlink
       const cache2 = trackedTmp('dsh-cache2-')
-      symlinkSync(realTarget, join(cache2, 'v1.1.0'))
+      makeSymlink(realTarget, join(cache2, 'v1.1.0'), true)
       assert.equal((await ensureDesktopPetBinary({ ...common, cacheRoot: cache2 })).ok, false)
 
       // 3) cached binary file is a symlink
@@ -541,7 +563,7 @@ try {
       mkdirSync(vDir, { recursive: true })
       const victim = join(realTarget, 'victim')
       writeFileSync(victim, payload)
-      symlinkSync(victim, join(vDir, 'whale-pet-win32-x64.exe'))
+      makeSymlink(victim, join(vDir, 'whale-pet-win32-x64.exe'), false)
       const r3 = await ensureDesktopPetBinary({ ...common, cacheRoot: cache3 })
       assert.equal(r3.ok, false)
       assert.equal(lstatSync(join(vDir, 'whale-pet-win32-x64.exe')).isSymbolicLink(), true)
@@ -661,7 +683,7 @@ try {
     const realTarget = trackedTmp('dsh-anc-real-')
     mkdirSync(join(realTarget, 'sub'), { recursive: true })
     const symAnc = join(base, 'sym-ancestor')
-    symlinkSync(realTarget, symAnc)
+    makeSymlink(realTarget, symAnc, true)
     const nestedCacheRoot = join(symAnc, 'sub', 'bin')
     const res = await ensureDesktopPetBinary({
       version: '1.1.0',
@@ -713,7 +735,7 @@ try {
     const outsideSums = join(trackedTmp('dsh-outside-sums-'), 'SHA256SUMS.txt')
     writeFileSync(outsideSums, `${hash}  whale-pet-win32-x64.exe\n`)
     rmSync(join(versionDir, 'SHA256SUMS.txt'))
-    symlinkSync(outsideSums, join(versionDir, 'SHA256SUMS.txt'))
+    makeSymlink(outsideSums, join(versionDir, 'SHA256SUMS.txt'), false)
     const badRes = await ensureDesktopPetBinary({
       version: '1.1.0',
       platform: 'win32',
@@ -961,18 +983,21 @@ try {
 
     // Real HTTPS -> HTTP redirect downgrade check using ephemeral self-signed cert in a child process with NODE_EXTRA_CA_CERTS
     const certDir = trackedTmp('dsh-cert-')
-    let hasOpenssl = true
-    try {
-      execFileSync('openssl', [
-        'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-        '-keyout', join(certDir, 'key.pem'),
-        '-out', join(certDir, 'cert.pem'),
-        '-days', '1',
-        '-subj', '/CN=127.0.0.1',
-        '-addext', 'subjectAltName=IP:127.0.0.1',
-      ], { stdio: 'ignore' })
-    } catch {
-      hasOpenssl = false
+    const opensslBin = resolveOpensslBin()
+    let hasOpenssl = Boolean(opensslBin)
+    if (hasOpenssl) {
+      try {
+        execFileSync(opensslBin, [
+          'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+          '-keyout', join(certDir, 'key.pem'),
+          '-out', join(certDir, 'cert.pem'),
+          '-days', '1',
+          '-subj', '/CN=127.0.0.1',
+          '-addext', 'subjectAltName=IP:127.0.0.1',
+        ], { stdio: 'ignore' })
+      } catch {
+        hasOpenssl = false
+      }
     }
     if (!hasOpenssl) {
       if (process.env.CI === 'true') {
@@ -997,7 +1022,7 @@ try {
       const hs = await listenServer(httpsServer)
       try {
         const script = `
-          import { ensureDesktopPetBinary } from ${JSON.stringify(join(ROOT, 'lib', 'runtime-downloader.js'))};
+          import { ensureDesktopPetBinary } from ${JSON.stringify(DOWNLOADER_MODULE_URL)};
           const res = await ensureDesktopPetBinary({
             version: '1.1.0',
             platform: 'win32',
@@ -1146,18 +1171,21 @@ try {
 
   await runTest('supports HTTPS_PROXY CONNECT tunnel', async () => {
     const certDir = trackedTmp('dsh-proxy-cert-')
-    let hasOpenssl = true
-    try {
-      execFileSync('openssl', [
-        'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-        '-keyout', join(certDir, 'key.pem'),
-        '-out', join(certDir, 'cert.pem'),
-        '-days', '1',
-        '-subj', '/CN=proxy-only.invalid',
-        '-addext', 'subjectAltName=DNS:proxy-only.invalid',
-      ], { stdio: 'ignore' })
-    } catch {
-      hasOpenssl = false
+    const opensslBin = resolveOpensslBin()
+    let hasOpenssl = Boolean(opensslBin)
+    if (hasOpenssl) {
+      try {
+        execFileSync(opensslBin, [
+          'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+          '-keyout', join(certDir, 'key.pem'),
+          '-out', join(certDir, 'cert.pem'),
+          '-days', '1',
+          '-subj', '/CN=proxy-only.invalid',
+          '-addext', 'subjectAltName=DNS:proxy-only.invalid',
+        ], { stdio: 'ignore' })
+      } catch {
+        hasOpenssl = false
+      }
     }
     if (!hasOpenssl) {
       if (process.env.CI === 'true') {
@@ -1208,7 +1236,7 @@ try {
       const pkgRoot = trackedTmp('dsh-pkg-')
       const cacheRoot = trackedTmp('dsh-cache-')
       const script = `
-        import { ensureDesktopPetBinary } from ${JSON.stringify(join(ROOT, 'lib', 'runtime-downloader.js'))};
+        import { ensureDesktopPetBinary } from ${JSON.stringify(DOWNLOADER_MODULE_URL)};
         const res = await ensureDesktopPetBinary({
           version: '1.1.0',
           platform: 'win32',
@@ -1238,7 +1266,7 @@ try {
 
       // Scheme-less HTTPS_PROXY (host:port) must also work seamlessly
       const makeProxyScript = (cRoot) => `
-        import { ensureDesktopPetBinary } from ${JSON.stringify(join(ROOT, 'lib', 'runtime-downloader.js'))};
+        import { ensureDesktopPetBinary } from ${JSON.stringify(DOWNLOADER_MODULE_URL)};
         const res = await ensureDesktopPetBinary({
           version: '1.1.0',
           platform: 'win32',

@@ -53,12 +53,15 @@ jobs:
           fi
 
       - name: Run desktop core logic tests
+        shell: bash
         run: node scripts/test_desktop_core.mjs
 
       - name: Run runtime downloader tests
+        shell: bash
         run: node scripts/test_downloader.mjs
 
       - name: Run Cordis plugin test suite
+        shell: bash
         run: node scripts/test_suite.mjs
 
       - name: Run Tauri cross-file static verifier
@@ -73,7 +76,7 @@ jobs:
 
   test-macos:
     name: macOS Swift 6 Build & Codesign Verification
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository

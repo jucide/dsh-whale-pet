@@ -445,7 +445,8 @@ check('Reversible ctx.effect teardown closes bridge cleanly', closedCleanly)
 }
 
 // Test win32 graceful POST /shutdown (with valid X-Whale-Token) and 400ms SIGTERM fallback
-{
+// (Uses a POSIX #!/bin/sh mock child; on real win32 runners, Rust cargo test covers /shutdown directly.)
+if (process.platform !== 'win32') {
   const runWin32TeardownCase = async (ignoreShutdown) => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-shutdown-test-'))
     const readyFile = join(tmpDir, 'ready.txt')
