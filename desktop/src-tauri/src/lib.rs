@@ -43,6 +43,7 @@ pub struct AppState {
     bridge: Arc<BridgeService>,
     tracker: Arc<CursorTracker>,
     overlay_visible: Arc<AtomicBool>,
+    frontend_revealed: Arc<AtomicBool>,
     welcome_just_shown: AtomicBool,
     shutdown_done: Arc<AtomicBool>,
     platform_info: PlatformInfo,
@@ -282,7 +283,9 @@ fn apply_overlay_visibility(
     persist_hidden_mode: bool,
 ) {
     let prev = state.overlay_visible.swap(visible, Ordering::SeqCst);
-    state.tracker.set_overlay_visible(visible);
+    if !visible {
+        state.tracker.set_overlay_visible(false);
+    }
 
     let (effective_mode, updated_settings) = if let Ok(mut s) = state.settings.lock() {
         let mut dirty = false;
@@ -303,16 +306,31 @@ fn apply_overlay_visibility(
 
     sync_bridge_power_for_visibility(state, visible, effective_mode);
 
-    if let Some(main_win) = app.get_webview_window("main") {
-        if visible {
+    let app_for_ui = app.clone();
+    let tracker_for_ui = Arc::clone(&state.tracker);
+    let overlay_visible_for_ui = Arc::clone(&state.overlay_visible);
+    let _ = app.run_on_main_thread(move || {
+        let should_show = overlay_visible_for_ui.load(Ordering::SeqCst);
+        let Some(main_win) = app_for_ui.get_webview_window("main") else {
+            return;
+        };
+        if should_show {
+            let was_hidden = !main_win.is_visible().unwrap_or(false);
             #[cfg(windows)]
             {
+                let prev_fg = platform::get_foreground_window();
                 if let Ok(hwnd) = main_win.hwnd() {
-                    platform::configure_overlay_window_styles(
-                        hwnd.0 as *mut core::ffi::c_void,
-                        true,
-                    );
-                    platform::show_window_no_activate(hwnd.0 as *mut core::ffi::c_void);
+                    let hwnd_raw = hwnd.0 as *mut core::ffi::c_void;
+                    let hwnd_isize = hwnd.0 as isize;
+                    platform::configure_overlay_window_styles(hwnd_raw, true);
+                    let _ = main_win.show();
+                    platform::show_window_no_activate(hwnd_raw);
+                    if prev_fg != 0
+                        && prev_fg != hwnd_isize
+                        && platform::get_foreground_window() == hwnd_isize
+                    {
+                        platform::restore_foreground_window(prev_fg);
+                    }
                 } else {
                     let _ = main_win.show();
                 }
@@ -321,11 +339,16 @@ fn apply_overlay_visibility(
             {
                 let _ = main_win.show();
             }
-            state.tracker.sync_ignore_cursor_on_show(&main_win);
+            tracker_for_ui.set_overlay_visible(true);
+            tracker_for_ui.sync_ignore_cursor_on_show(&main_win);
+            if was_hidden {
+                models::append_desktop_log("window shown");
+            }
         } else {
+            tracker_for_ui.set_overlay_visible(false);
             let _ = main_win.hide();
         }
-    }
+    });
 
     if prev != visible {
         let _ = app.emit_to(
@@ -1046,6 +1069,7 @@ fn set_overlay_visible(
     visible: bool,
     persist_hidden_mode: bool,
 ) -> Result<(), String> {
+    state.frontend_revealed.store(true, Ordering::SeqCst);
     apply_overlay_visibility(&app, &state, visible, persist_hidden_mode);
     Ok(())
 }
@@ -1261,7 +1285,32 @@ fn start_native_drag_fallback(app: AppHandle) -> Result<(), String> {
 
 // MARK: - App Entry
 
+fn install_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "<non-string panic payload>"
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        models::append_desktop_log(&format!("PANIC at {}: {}", location, payload));
+        prev_hook(info);
+    }));
+}
+
 pub fn run(config: RuntimeConfig) {
+    install_panic_hook();
+    models::append_desktop_log(&format!(
+        "run start (bridge_port={}, push_port={}, parent_pid={})",
+        config.bridge_port, config.push_port, config.parent_pid
+    ));
+
     let Some(lock) = platform::SingleInstanceLock::acquire("whale.lock") else {
         eprintln!("[WhalePet] Another WhalePet instance is already running; exiting.");
         return;
@@ -1273,7 +1322,8 @@ pub fn run(config: RuntimeConfig) {
     let pets = sprites::load_all_pets();
     let bridge = BridgeService::new(&config);
     let tracker = CursorTracker::new(platform_info.is_pure_wayland);
-    tracker.set_overlay_visible(initial_visible);
+    // Keep tracker parked until the overlay is actually revealed on the main thread.
+    tracker.set_overlay_visible(false);
 
     let mut welcome_just_shown = false;
     if settings.show_welcome_on_first_run && !settings.has_seen_welcome {
@@ -1306,6 +1356,7 @@ pub fn run(config: RuntimeConfig) {
         bridge: Arc::clone(&bridge),
         tracker: Arc::clone(&tracker),
         overlay_visible: Arc::new(AtomicBool::new(initial_visible)),
+        frontend_revealed: Arc::new(AtomicBool::new(false)),
         welcome_just_shown: AtomicBool::new(welcome_just_shown),
         shutdown_done: Arc::new(AtomicBool::new(false)),
         platform_info: platform_info.clone(),
@@ -1421,9 +1472,12 @@ pub fn run(config: RuntimeConfig) {
             );
             bridge_ref.start();
 
-            // Configure main overlay window styles, click-through, and event listeners.
+            // Configure main overlay window styles and event listeners.
             // Keep "main" hidden until frontend completes restoreInitialPlacement() and
             // calls set_overlay_visible(true, false) (prevents startup flash/focus steal).
+            // Do NOT set_ignore_cursor_events(true) while still hidden to avoid pre-paint
+            // WS_EX_LAYERED | WS_EX_TRANSPARENT DirectComposition stalls on Windows;
+            // sync_ignore_cursor_on_show applies it once shown.
             if let Some(main_win) = app.get_webview_window("main") {
                 #[cfg(windows)]
                 if let Ok(hwnd) = main_win.hwnd() {
@@ -1432,7 +1486,6 @@ pub fn run(config: RuntimeConfig) {
                         true,
                     );
                 }
-                let _ = main_win.set_ignore_cursor_events(true);
 
                 let init_pos = main_win
                     .outer_position()
@@ -1613,23 +1666,72 @@ pub fn run(config: RuntimeConfig) {
                 eprintln!("[WhalePet] Pure Wayland session detected; global shortcut disabled.");
             }
 
-            // Build system tray icon + dynamic menu.
-            let tray_icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))
-                .map_err(|e| format!("Failed to load tray icon: {}", e))?;
-            let tray_menu = build_tray_menu(&app_handle)?;
-            TrayIconBuilder::with_id(TRAY_ID)
-                .icon(tray_icon)
-                .tooltip("DeepSeek 小鲸娘 (dsh-whale-pet)")
-                .menu(&tray_menu)
-                .show_menu_on_left_click(true)
-                .on_menu_event(|app, event| {
-                    handle_tray_menu_event(app, event.id().as_ref());
-                })
-                .build(app)?;
+            // Build system tray icon + dynamic menu (degrade gracefully if Explorer tray isn't ready).
+            match Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+                Ok(tray_icon) => match build_tray_menu(&app_handle) {
+                    Ok(tray_menu) => {
+                        if let Err(err) = TrayIconBuilder::with_id(TRAY_ID)
+                            .icon(tray_icon)
+                            .tooltip("DeepSeek 小鲸娘 (dsh-whale-pet)")
+                            .menu(&tray_menu)
+                            .show_menu_on_left_click(true)
+                            .on_menu_event(|app, event| {
+                                handle_tray_menu_event(app, event.id().as_ref());
+                            })
+                            .build(app)
+                        {
+                            let msg = format!("tray failed: {}", err);
+                            eprintln!("[WhalePet] {}", msg);
+                            models::append_desktop_log(&msg);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("tray failed (menu build): {}", err);
+                        eprintln!("[WhalePet] {}", msg);
+                        models::append_desktop_log(&msg);
+                    }
+                },
+                Err(err) => {
+                    let msg = format!("tray failed (icon decode): {}", err);
+                    eprintln!("[WhalePet] {}", msg);
+                    models::append_desktop_log(&msg);
+                }
+            }
 
             // Start adaptive physical-pixel cursor tracker & click-through thread.
             let tracker_ref = Arc::clone(&app.state::<AppState>().tracker);
             tracker_ref.start(app_handle.clone());
+
+            // Safety fallback: if frontend does not call set_overlay_visible within 2.5s
+            // while initial_visible == true, force reveal on the main thread.
+            if initial_visible {
+                let fallback_app = app_handle.clone();
+                let revealed_flag = Arc::clone(&app.state::<AppState>().frontend_revealed);
+                let shutdown_flag = Arc::clone(&app.state::<AppState>().shutdown_done);
+                let visible_flag = Arc::clone(&app.state::<AppState>().overlay_visible);
+                let _ = std::thread::Builder::new()
+                    .name("whale-reveal-fallback".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(2500));
+                        if !revealed_flag.load(Ordering::SeqCst)
+                            && !shutdown_flag.load(Ordering::SeqCst)
+                            && visible_flag.load(Ordering::SeqCst)
+                        {
+                            let st = fallback_app.state::<AppState>();
+                            let still_always = st
+                                .settings
+                                .lock()
+                                .map(|s| s.visibility_mode == PetVisibilityMode::Always)
+                                .unwrap_or(false);
+                            if still_always {
+                                models::append_desktop_log(
+                                    "frontend did not call set_overlay_visible within 2.5s; forcing reveal",
+                                );
+                                apply_overlay_visibility(&fallback_app, &st, true, false);
+                            }
+                        }
+                    });
+            }
 
             // Start parent host watchdog (exits automatically if DSH host terminates).
             let watchdog_app = app_handle.clone();
@@ -1638,6 +1740,7 @@ pub fn run(config: RuntimeConfig) {
                 watchdog_app.exit(0);
             });
 
+            models::append_desktop_log("setup ok");
             Ok(())
         });
 

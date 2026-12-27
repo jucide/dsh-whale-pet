@@ -10,13 +10,18 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 import plugin, { checkPlatformSupport, openDshSchemeSafely } from '../lib/index.js'
+
+// Isolate diagnostic log writes during test runs so we never pollute real ~/.dsh/whale-pet/plugin.log
+const DEFAULT_TEST_LOG_DIR = mkdtempSync(join(tmpdir(), 'dsh-whale-pet-testlog-'))
+process.env.DSH_WHALE_PET_LOG_PATH = join(DEFAULT_TEST_LOG_DIR, 'plugin.log')
 
 function getFreePort() {
   return new Promise((resolvePort, rejectPort) => {
@@ -95,8 +100,8 @@ check('package.json declares dsh.bundle.patch', pkg?.dsh?.bundle?.patch === './c
 check('package.json declares dsh.client & ./client export', pkg?.exports?.['./client'] === './lib/client.js' && pkg?.dsh?.client?.platform === 'web')
 check('lib/client.js exists & calls uiWorkspace.openSession', existsSync(join(ROOT, 'lib', 'client.js')) && readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8').includes('openSession'))
 check('package.json declares icon assets/logo.svg', pkg?.icon === 'assets/logo.svg')
-check('package.json supports darwin/win32 (no linux) & arm64/x64 at v1.1.1',
-  pkg?.version === '1.1.1' &&
+check('package.json supports darwin/win32 (no linux) & arm64/x64 at v1.1.2',
+  pkg?.version === '1.1.2' &&
   Array.isArray(pkg?.os) && pkg.os.length === 2 &&
   pkg.os.includes('darwin') && pkg.os.includes('win32') && !pkg.os.includes('linux') &&
   Array.isArray(pkg?.cpu) && pkg.cpu.includes('arm64') && pkg.cpu.includes('x64') &&
@@ -792,6 +797,756 @@ srv.listen(pushPort, '127.0.0.1', () => {
 
 mockPetServer.closeAllConnections?.()
 mockPetServer.close()
+
+console.log('\n== 4. Diagnostic Logger (plugin.log), Redaction, Rotation & Symlink Guard ==')
+{
+  const logTmpDir = mkdtempSync(join(tmpdir(), 'dsh-log-suite-'))
+  try {
+    // 4a. Basic lifecycle logging + Cordis logger factory function support + secret redaction
+    const logPath1 = join(logTmpDir, 'sub', 'plugin.log')
+    const factoryLogs = []
+    const localDisposers = []
+    const p1 = await getFreePort()
+    const push1 = await getFreePort()
+    const secretToken = 'super-secret-bridge-token-abcdef1234567890'
+    const prevEnvToken = process.env.DSH_WHALE_PET_TOKEN
+    process.env.DSH_WHALE_PET_TOKEN = 'env-secret-token-xyz987654321'
+    try {
+      const factoryCtx = {
+        logger(scope) {
+          return {
+            info(m) { factoryLogs.push(`INFO:${scope}:${m}`) },
+            warn(m) { factoryLogs.push(`WARN:${scope}:${m}`) },
+            error(m) { factoryLogs.push(`ERROR:${scope}:${m}`) },
+          }
+        },
+        on() {},
+        inject() {},
+        effect(fn) {
+          const d = fn()
+          if (typeof d === 'function') localDisposers.push(d)
+        },
+      }
+      plugin.apply(factoryCtx, {
+        _platform: TEST_HOST_PLATFORM,
+        _arch: TEST_HOST_ARCH,
+        _logPath: logPath1,
+        port: p1,
+        petPushPort: push1,
+        authToken: secretToken,
+        autoLaunchNative: false,
+      })
+      await new Promise((r) => setTimeout(r, 120))
+      for (const d of localDisposers) d()
+      await new Promise((r) => setTimeout(r, 50))
+    } finally {
+      if (prevEnvToken === undefined) delete process.env.DSH_WHALE_PET_TOKEN
+      else process.env.DSH_WHALE_PET_TOKEN = prevEnvToken
+    }
+
+    const logExists = existsSync(logPath1)
+    const logContent = logExists ? readFileSync(logPath1, 'utf8') : ''
+    const logLines = logContent.trim().split('\n').filter(Boolean)
+    check('plugin.log created at configured _logPath with structured entries',
+      logExists && logLines.length >= 4 && logLines.every((l) => /^\d{4}-\d{2}-\d{2}T\S+ \[(?:INFO|WARN|ERROR|DEBUG)\] \[pid=\d+\] \S+ /.test(l)),
+      `lines=${logLines.length}`)
+    check('plugin.log records apply.start, platform.check, bridge.listening, and dispose checkpoints',
+      logContent.includes(' apply.start ') &&
+      logContent.includes(' platform.check ') &&
+      logContent.includes(' bridge.listening ') &&
+      logContent.includes(' dispose '))
+    check('Supports Cordis logger factory function ctx.logger(scope)',
+      factoryLogs.some((m) => m.includes('dsh-whale-pet') && m.includes('bridge listening')),
+      `factoryLogs=${factoryLogs.length}`)
+    check('plugin.log never leaks bridgeToken or DSH_WHALE_PET_TOKEN',
+      !logContent.includes(secretToken) && !logContent.includes('env-secret-token-xyz987654321'))
+
+    // 4b. 256 KiB single-backup rotation (plugin.log -> plugin.log.1)
+    const rotLogPath = join(logTmpDir, 'rot', 'plugin.log')
+    mkdirSync(dirname(rotLogPath), { recursive: true })
+    writeFileSync(rotLogPath, 'A'.repeat(260 * 1024) + '\n')
+    const rotDisposers = []
+    const pRot = await getFreePort()
+    const pushRot = await getFreePort()
+    plugin.apply(
+      {
+        logger: { info() {}, warn() {}, error() {} },
+        on() {},
+        inject() {},
+        effect(fn) { const d = fn(); if (typeof d === 'function') rotDisposers.push(d) },
+      },
+      {
+        _platform: TEST_HOST_PLATFORM,
+        _arch: TEST_HOST_ARCH,
+        _logPath: rotLogPath,
+        port: pRot,
+        petPushPort: pushRot,
+        authToken: TEST_AUTH_TOKEN,
+        autoLaunchNative: false,
+      },
+    )
+    await new Promise((r) => setTimeout(r, 100))
+    for (const d of rotDisposers) d()
+    const rotBackup = `${rotLogPath}.1`
+    check('Rotates plugin.log > 256 KiB to plugin.log.1 and writes fresh log',
+      existsSync(rotBackup) && statSync(rotBackup).size >= 260 * 1024 &&
+      existsSync(rotLogPath) && statSync(rotLogPath).size < 16 * 1024 &&
+      readFileSync(rotLogPath, 'utf8').includes(' apply.start '))
+
+    // 4c. Symlink guard refuses writing through symlink
+    const symDir = join(logTmpDir, 'sym')
+    mkdirSync(symDir, { recursive: true })
+    const realTarget = join(symDir, 'victim.txt')
+    writeFileSync(realTarget, 'UNTOUCHED')
+    const symLog = join(symDir, 'plugin.log')
+    symlinkSync(realTarget, symLog)
+    const symDisposers = []
+    const pSym = await getFreePort()
+    const pushSym = await getFreePort()
+    let symCrashed = false
+    try {
+      plugin.apply(
+        {
+          logger: { info() {}, warn() {}, error() {} },
+          on() {},
+          inject() {},
+          effect(fn) { const d = fn(); if (typeof d === 'function') symDisposers.push(d) },
+        },
+        {
+          _platform: TEST_HOST_PLATFORM,
+          _arch: TEST_HOST_ARCH,
+          _logPath: symLog,
+          port: pSym,
+          petPushPort: pushSym,
+          authToken: TEST_AUTH_TOKEN,
+          autoLaunchNative: false,
+        },
+      )
+      await new Promise((r) => setTimeout(r, 80))
+    } catch {
+      symCrashed = true
+    } finally {
+      for (const d of symDisposers) try { d() } catch {}
+    }
+    check('Symlink guard refuses writing through symlink without crashing',
+      !symCrashed && lstatSync(symLog).isSymbolicLink() && readFileSync(realTarget, 'utf8') === 'UNTOUCHED')
+  } finally {
+    try { rmSync(logTmpDir, { recursive: true, force: true }) } catch {}
+  }
+}
+
+console.log('\n== 5. Dynamic Port Fallback (bridgePort & petPushPort) ==')
+{
+  const fbTmpDir = mkdtempSync(join(tmpdir(), 'dsh-port-fallback-'))
+  const blockerBridge = net.createServer()
+  await new Promise((r) => blockerBridge.listen(0, '127.0.0.1', r))
+  const occupiedBridgePort = blockerBridge.address().port
+  const fbLogPath = join(fbTmpDir, 'bridge-fb.log')
+  const fbDisposers = []
+  try {
+    plugin.apply(
+      {
+        logger: { info() {}, warn() {}, error() {} },
+        on() {},
+        inject() {},
+        effect(fn) { const d = fn(); if (typeof d === 'function') fbDisposers.push(d) },
+      },
+      {
+        _platform: TEST_HOST_PLATFORM,
+        _arch: TEST_HOST_ARCH,
+        _logPath: fbLogPath,
+        port: occupiedBridgePort,
+        petPushPort: await getFreePort(),
+        authToken: TEST_AUTH_TOKEN,
+        autoLaunchNative: false,
+      },
+    )
+    await new Promise((r) => setTimeout(r, 150))
+    const logText = existsSync(fbLogPath) ? readFileSync(fbLogPath, 'utf8') : ''
+    const match = /bridge listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(logText)
+    const actualPort = match ? Number(match[1]) : 0
+    let healthOk = false
+    if (actualPort > 0 && actualPort !== occupiedBridgePort) {
+      const h = await httpJson(actualPort, 'GET', '/api/health')
+      healthOk = h.status === 200 && h.json.ok === true && h.json.bridgePort === actualPort && Boolean(h.json.petStatus)
+    }
+    check('bridgePort falls back to ephemeral port when configured port is occupied',
+      actualPort > 0 && actualPort !== occupiedBridgePort && healthOk && logText.includes(' bridge.fallback '),
+      `occupied=${occupiedBridgePort} -> fallback=${actualPort}`)
+  } finally {
+    for (const d of fbDisposers) try { d() } catch {}
+    await new Promise((r) => blockerBridge.close(() => r()))
+    try { rmSync(fbTmpDir, { recursive: true, force: true }) } catch {}
+  }
+}
+
+if (process.platform !== 'win32') {
+  console.log('\n== 6. Push Port Fallback, Env Dedup, Stderr Crash Diagnostics, Auto/Manual Retry & Status/Retry Routes ==')
+  const diagTmpDir = mkdtempSync(join(tmpdir(), 'dsh-diag-suite-'))
+  const blockerBridge = net.createServer()
+  const blockerPush = net.createServer()
+  await new Promise((r) => blockerBridge.listen(0, '127.0.0.1', r))
+  await new Promise((r) => blockerPush.listen(0, '127.0.0.1', r))
+  const occupiedBridge = blockerBridge.address().port
+  const occupiedPush = blockerPush.address().port
+
+  // 6a. Spawned child receives fallback bridgePort & pushPort, deduped token env, and early crash stderr is redacted + sets petStatus='error'
+  {
+    const childInfoFile = join(diagTmpDir, 'child-info.json')
+    const crashChildJs = join(diagTmpDir, 'crash-pet.mjs')
+    const diagLogPath = join(diagTmpDir, 'crash-plugin.log')
+    const crashToken = 'crash-secret-token-998877665544332211'
+    writeFileSync(crashChildJs, `
+import { writeFileSync } from 'node:fs';
+const tokenKeys = Object.keys(process.env).filter((k) => k.toLowerCase() === 'dsh_whale_pet_token');
+writeFileSync(${JSON.stringify(childInfoFile)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  tokenKeys,
+  tokenValue: process.env.DSH_WHALE_PET_TOKEN || '',
+}));
+process.stderr.write('FATAL boot error via https://alice:topsecret@proxy.corp:8080 token=' + (process.env.DSH_WHALE_PET_TOKEN || '') + '\\n');
+process.exit(42);
+`)
+    const testVer = '0.0.0-crash'
+    const mockExe = Buffer.from(`#!/bin/sh\nexec "${process.execPath}" "${crashChildJs}" "$@"\n`)
+    const mockHash = createHash('sha256').update(mockExe).digest('hex')
+    const cacheRoot = join(diagTmpDir, 'cache-crash')
+    const verDir = join(cacheRoot, `v${testVer}`)
+    mkdirSync(verDir, { recursive: true })
+    const cachedExe = join(verDir, 'whale-pet-win32-x64.exe')
+    writeFileSync(cachedExe, mockExe)
+    chmodSync(cachedExe, 0o755)
+
+    const assetSrv = http.createServer((req, res) => {
+      if (req.url === `/v${testVer}/SHA256SUMS.txt`) {
+        res.writeHead(200)
+        res.end(`${mockHash}  whale-pet-win32-x64.exe\n`)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((r) => assetSrv.listen(0, '127.0.0.1', r))
+    const assetPort = assetSrv.address().port
+
+    const savedEnv = {
+      DSH_WHALE_PET_RELEASE_BASE_URL: process.env.DSH_WHALE_PET_RELEASE_BASE_URL,
+      DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK: process.env.DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK,
+      DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS: process.env.DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS,
+      dsh_whale_pet_token: process.env.dsh_whale_pet_token,
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      http_proxy: process.env.http_proxy,
+      https_proxy: process.env.https_proxy,
+    }
+    process.env.DSH_WHALE_PET_RELEASE_BASE_URL = `http://127.0.0.1:${assetPort}`
+    process.env.DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK = '1'
+    process.env.DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS = '1'
+    process.env.dsh_whale_pet_token = 'stale-lowercase-token'
+    delete process.env.HTTP_PROXY
+    delete process.env.HTTPS_PROXY
+    delete process.env.http_proxy
+    delete process.env.https_proxy
+
+    const localRoutes = []
+    const localDisposers = []
+    const localSseFrames = []
+    const localWs = {
+      register(route) {
+        localRoutes.push(route)
+        return () => {
+          const i = localRoutes.indexOf(route)
+          if (i >= 0) localRoutes.splice(i, 1)
+        }
+      },
+    }
+    try {
+      plugin.apply(
+        {
+          logger: { info() {}, warn() {}, error() {} },
+          get(k) { return k === 'webServer' ? localWs : undefined },
+          inject(deps, cb) {
+            if (Array.isArray(deps) && deps.includes('webServer')) {
+              cb({ webServer: localWs, effect(fn) { const d = fn(); if (typeof d === 'function') localDisposers.push(d) } })
+            }
+          },
+          on() {},
+          effect(fn) { const d = fn(); if (typeof d === 'function') localDisposers.push(d) },
+        },
+        {
+          _platform: 'win32',
+          _arch: 'x64',
+          _version: testVer,
+          _logPath: diagLogPath,
+          _defaultPushPort: occupiedPush,
+          port: occupiedBridge,
+          authToken: crashToken,
+          cacheRoot,
+          autoLaunchNative: true,
+        },
+      )
+
+      // Connect SSE client to capture live pet-status broadcasts
+      const evRoute = localRoutes.find((r) => r.path === '/dsh-whale-pet/events')
+      if (evRoute) {
+        evRoute.handler(
+          { method: 'GET', headers: {}, on() {} },
+          { writableEnded: false, destroyed: false, writeHead() {}, write(c) { localSseFrames.push(String(c)) }, end() { this.writableEnded = true } },
+        )
+      }
+
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline) {
+        if (existsSync(childInfoFile) && existsSync(diagLogPath) && readFileSync(diagLogPath, 'utf8').includes(' pet.exit ')) {
+          break
+        }
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      await new Promise((r) => setTimeout(r, 80))
+
+      const childInfo = existsSync(childInfoFile) ? JSON.parse(readFileSync(childInfoFile, 'utf8')) : null
+      const bIdx = childInfo?.argv?.indexOf('--bridge-port') ?? -1
+      const pIdx = childInfo?.argv?.indexOf('--push-port') ?? -1
+      const childBridgePort = bIdx >= 0 ? Number(childInfo.argv[bIdx + 1]) : 0
+      const childPushPort = pIdx >= 0 ? Number(childInfo.argv[pIdx + 1]) : 0
+      const crashLog = existsSync(diagLogPath) ? readFileSync(diagLogPath, 'utf8') : ''
+
+      check('Spawned child receives fallback bridgePort and fallback pushPort (neither is occupied)',
+        childBridgePort > 0 && childBridgePort !== occupiedBridge &&
+        childPushPort > 0 && childPushPort !== occupiedPush &&
+        childBridgePort !== childPushPort,
+        `bridge=${childBridgePort} (was ${occupiedBridge}), push=${childPushPort} (was ${occupiedPush})`)
+      check('Child env deduplicates case-insensitive DSH_WHALE_PET_TOKEN keys',
+        Array.isArray(childInfo?.tokenKeys) && childInfo.tokenKeys.length === 1 &&
+        childInfo.tokenKeys[0] === 'DSH_WHALE_PET_TOKEN' && childInfo.tokenValue === crashToken,
+        `keys=${JSON.stringify(childInfo?.tokenKeys)}`)
+      check('Early child crash (<5s) logs pet.exit with code=42 and redacts stderr secrets & URL credentials',
+        crashLog.includes(' pet.spawn ') && crashLog.includes(' pet.exit ') &&
+        crashLog.includes('code=42') && crashLog.includes('FATAL boot error') &&
+        crashLog.includes('https://<redacted>@proxy.corp:8080') &&
+        !crashLog.includes(crashToken) && !crashLog.includes('alice:topsecret'))
+
+      // Verify GET /dsh-whale-pet/status reflects error state and enforces same-origin
+      const statusRoute = localRoutes.find((r) => r.path === '/dsh-whale-pet/status')
+      const retryRoute = localRoutes.find((r) => r.path === '/dsh-whale-pet/retry')
+      check('Mounts /dsh-whale-pet/status and /dsh-whale-pet/retry routes on webServer',
+        Boolean(statusRoute) && Boolean(retryRoute))
+      if (statusRoute && retryRoute) {
+        let stCode = 0
+        let stBody = ''
+        statusRoute.handler(
+          { method: 'GET', headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' } },
+          { writeHead(c) { stCode = c }, end(b) { stBody = String(b || '') } },
+        )
+        const stJson = stBody ? JSON.parse(stBody) : {}
+        check('GET /dsh-whale-pet/status returns sanitized error petStatus with logPath & canRetry',
+          stCode === 200 && stJson.ok === true &&
+          stJson.status?.phase === 'error' &&
+          stJson.status?.canRetry === true &&
+          stJson.status?.logPath === diagLogPath &&
+          !JSON.stringify(stJson).includes(crashToken),
+          `phase=${stJson.status?.phase}`)
+
+        let stCrossCode = 0
+        statusRoute.handler(
+          { method: 'GET', headers: { host: '127.0.0.1:3000', origin: 'https://evil.example' } },
+          { writeHead(c) { stCrossCode = c }, end() {} },
+        )
+        let retryCrossCode = 0
+        retryRoute.handler(
+          { method: 'POST', headers: { host: '127.0.0.1:3000', origin: 'https://evil.example' } },
+          { writeHead(c) { retryCrossCode = c }, end() {} },
+        )
+        let retryMethodCode = 0
+        retryRoute.handler(
+          { method: 'GET', headers: { host: '127.0.0.1:3000' } },
+          { writeHead(c) { retryMethodCode = c }, end() {} },
+        )
+        let retryRebindCode = 0
+        retryRoute.handler(
+          { method: 'POST', headers: { host: 'evil.example:3000', origin: 'http://evil.example:3000', 'sec-fetch-site': 'same-origin' } },
+          { writeHead(c) { retryRebindCode = c }, end() {} },
+        )
+        let retryHeaderlessCode = 0
+        retryRoute.handler(
+          { method: 'POST', headers: { host: '127.0.0.1:3000' } },
+          { writeHead(c) { retryHeaderlessCode = c }, end() {} },
+        )
+        check('Status & retry routes block cross-origin/DNS-rebinding/headerless-POST (403) and wrong methods (405)',
+          stCrossCode === 403 && retryCrossCode === 403 && retryMethodCode === 405 && retryRebindCode === 403 && retryHeaderlessCode === 403,
+          `stCross=${stCrossCode}, retryCross=${retryCrossCode}, retryGet=${retryMethodCode}, rebind=${retryRebindCode}, headerless=${retryHeaderlessCode}`)
+      }
+
+      // Verify SSE received pet-status broadcast and new SSE client gets immediate replay
+      check('SSE channel broadcasts pet-status error frame on early crash',
+        localSseFrames.some((f) => f.includes('"pet-status"') && f.includes('"error"')))
+      if (evRoute) {
+        const replayFrames = []
+        evRoute.handler(
+          { method: 'GET', headers: {}, on() {} },
+          { writableEnded: false, destroyed: false, writeHead() {}, write(c) { replayFrames.push(String(c)) }, end() { this.writableEnded = true } },
+        )
+        check('New SSE client immediately receives replayed current pet-status frame',
+          replayFrames.some((f) => f.includes('"pet-status"') && f.includes('"error"')))
+      }
+    } finally {
+      for (const d of localDisposers) try { d() } catch {}
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      assetSrv.closeAllConnections?.()
+      await new Promise((r) => assetSrv.close(() => r()))
+    }
+  }
+
+  // 6b. Startup download failure -> 1 bounded auto-retry + manual POST /dsh-whale-pet/retry recovery
+  {
+    const retryLogPath = join(diagTmpDir, 'retry-plugin.log')
+    const okChildJs = join(diagTmpDir, 'ok-pet.mjs')
+    const okReadyFile = join(diagTmpDir, 'ok-ready.txt')
+    writeFileSync(okChildJs, `
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(okReadyFile)}, 'running');
+setInterval(() => {}, 10000);
+`)
+    const testVer = '0.0.0-retry'
+    const mockExe = Buffer.from(`#!/bin/sh\nexec "${process.execPath}" "${okChildJs}" "$@"\n`)
+    const mockHash = createHash('sha256').update(mockExe).digest('hex')
+    const cacheRoot = join(diagTmpDir, 'cache-retry')
+    let serveOk = false
+    let sumsRequests = 0
+    const retryAssetSrv = http.createServer((req, res) => {
+      if (req.url === `/v${testVer}/SHA256SUMS.txt`) {
+        sumsRequests++
+        if (!serveOk) {
+          res.writeHead(503)
+          res.end('temporarily unavailable')
+          return
+        }
+        res.writeHead(200)
+        res.end(`${mockHash}  whale-pet-win32-x64.exe\n`)
+        return
+      }
+      if (req.url === `/v${testVer}/whale-pet-win32-x64.exe` && serveOk) {
+        res.writeHead(200, { 'Content-Length': mockExe.length })
+        res.end(mockExe)
+        return
+      }
+      res.writeHead(503)
+      res.end('unavailable')
+    })
+    await new Promise((r) => retryAssetSrv.listen(0, '127.0.0.1', r))
+    const retryAssetPort = retryAssetSrv.address().port
+
+    const savedEnv = {
+      DSH_WHALE_PET_RELEASE_BASE_URL: process.env.DSH_WHALE_PET_RELEASE_BASE_URL,
+      DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK: process.env.DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK,
+      DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS: process.env.DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS,
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      http_proxy: process.env.http_proxy,
+      https_proxy: process.env.https_proxy,
+    }
+    process.env.DSH_WHALE_PET_RELEASE_BASE_URL = `http://127.0.0.1:${retryAssetPort}`
+    process.env.DSH_WHALE_PET_ALLOW_HTTP_LOOPBACK = '1'
+    process.env.DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS = '1'
+    delete process.env.HTTP_PROXY
+    delete process.env.HTTPS_PROXY
+    delete process.env.http_proxy
+    delete process.env.https_proxy
+
+    const localRoutes = []
+    const localDisposers = []
+    const localWs = {
+      register(route) {
+        localRoutes.push(route)
+        return () => {
+          const i = localRoutes.indexOf(route)
+          if (i >= 0) localRoutes.splice(i, 1)
+        }
+      },
+    }
+    try {
+      const bPort = await getFreePort()
+      const pPort = await getFreePort()
+      plugin.apply(
+        {
+          logger: { info() {}, warn() {}, error() {} },
+          get(k) { return k === 'webServer' ? localWs : undefined },
+          inject(deps, cb) {
+            if (Array.isArray(deps) && deps.includes('webServer')) {
+              cb({ webServer: localWs, effect(fn) { const d = fn(); if (typeof d === 'function') localDisposers.push(d) } })
+            }
+          },
+          on() {},
+          effect(fn) { const d = fn(); if (typeof d === 'function') localDisposers.push(d) },
+        },
+        {
+          _platform: 'win32',
+          _arch: 'x64',
+          _version: testVer,
+          _logPath: retryLogPath,
+          _retryDelayMs: 90,
+          port: bPort,
+          petPushPort: pPort,
+          authToken: TEST_AUTH_TOKEN,
+          cacheRoot,
+          autoLaunchNative: true,
+        },
+      )
+      // Wait for startup failure + single bounded auto-retry (both fail while serveOk === false)
+      await new Promise((r) => setTimeout(r, 420))
+      const afterAutoRetryRequests = sumsRequests
+      await new Promise((r) => setTimeout(r, 250))
+      const laterRequests = sumsRequests
+      check('Download failure schedules exactly 1 bounded auto-retry (no infinite loop)',
+        afterAutoRetryRequests >= 2 && laterRequests === afterAutoRetryRequests,
+        `afterAuto=${afterAutoRetryRequests}, later=${laterRequests}`)
+
+      // Now fix server and trigger manual retry via POST /dsh-whale-pet/retry
+      // Note: win32 downloader skips chmod(0o755) on downloaded exe; pre-seed executable cache or check recovery
+      const verDir = join(cacheRoot, `v${testVer}`)
+      mkdirSync(verDir, { recursive: true })
+      const exePath = join(verDir, 'whale-pet-win32-x64.exe')
+      writeFileSync(exePath, mockExe)
+      chmodSync(exePath, 0o755)
+      serveOk = true
+
+      const retryRoute = localRoutes.find((r) => r.path === '/dsh-whale-pet/retry')
+      const statusRoute = localRoutes.find((r) => r.path === '/dsh-whale-pet/status')
+      let retryStatus = 0
+      retryRoute?.handler(
+        { method: 'POST', headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' } },
+        { writeHead(c) { retryStatus = c }, end() {} },
+      )
+      const okDeadline = Date.now() + 4000
+      while (!existsSync(okReadyFile) && Date.now() < okDeadline) {
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      let finalStatusJson = {}
+      statusRoute?.handler(
+        { method: 'GET', headers: { host: '127.0.0.1:3000' } },
+        { writeHead() {}, end(b) { finalStatusJson = JSON.parse(String(b || '{}')) } },
+      )
+      check('POST /dsh-whale-pet/retry launches pet and transitions petStatus to running',
+        retryStatus === 200 && existsSync(okReadyFile) && finalStatusJson.status?.phase === 'running',
+        `retryHttp=${retryStatus}, ready=${existsSync(okReadyFile)}, phase=${finalStatusJson.status?.phase}`)
+    } finally {
+      for (const d of localDisposers) try { d() } catch {}
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      retryAssetSrv.closeAllConnections?.()
+      await new Promise((r) => retryAssetSrv.close(() => r()))
+    }
+  }
+
+  await new Promise((r) => blockerBridge.close(() => r()))
+  await new Promise((r) => blockerPush.close(() => r()))
+  try { rmSync(diagTmpDir, { recursive: true, force: true }) } catch {}
+}
+
+console.log('\n== 7. In-DSH Toast (lib/client.js), Windows Hide Flags & Docs ==')
+{
+  const indexSrc = readFileSync(join(ROOT, 'lib', 'index.js'), 'utf8')
+  const clientSrc = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const readmeSrc = readFileSync(join(ROOT, 'README.md'), 'utf8')
+
+  check('lib/client.js uses ZERO innerHTML/outerHTML/insertAdjacentHTML',
+    !/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(clientSrc))
+  check('lib/index.js passes windowsHide: true for pet spawn and rundll32.exe',
+    (indexSrc.match(/windowsHide:\s*true/g) || []).length >= 3)
+  check('README.md documents clicking 立即启用 and Windows plugin.log + desktop.log paths',
+    readmeSrc.includes('立即启用') &&
+    readmeSrc.includes('plugin.log') &&
+    readmeSrc.includes('desktop.log'))
+
+  // Unsupported platform exposes phase='unsupported' over webServer status route without calling ctx.effect
+  {
+    const unsupRoutes = []
+    let unsupCtxEffects = 0
+    const unsupDisposers = []
+    const unsupWs = {
+      register(r) { unsupRoutes.push(r); return () => {} },
+    }
+    plugin.apply(
+      {
+        logger: { info() {}, warn() {}, error() {} },
+        on() {},
+        inject(deps, cb) {
+          if (Array.isArray(deps) && deps.includes('webServer')) {
+            cb({ webServer: unsupWs, effect(fn) { const d = fn(); if (typeof d === 'function') unsupDisposers.push(d) } })
+          }
+        },
+        effect() { unsupCtxEffects++ },
+      },
+      { _platform: 'darwin', _arch: 'x64' },
+    )
+    const stRoute = unsupRoutes.find((r) => r.path === '/dsh-whale-pet/status')
+    let stJson = {}
+    stRoute?.handler(
+      { method: 'GET', headers: { host: '127.0.0.1:3000' } },
+      { writeHead() {}, end(b) { stJson = JSON.parse(String(b || '{}')) } },
+    )
+    for (const d of unsupDisposers) d()
+    check('Unsupported platform serves phase=unsupported on /dsh-whale-pet/status without starting bridge',
+      unsupCtxEffects === 0 && stJson.status?.phase === 'unsupported' && stJson.status?.canRetry === false)
+  }
+
+  // Execute lib/client.js in a minimal DOM/EventSource VM sandbox to test toast lifecycle
+  {
+    const makeEl = (tag) => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        attrs: {},
+        children: [],
+        parentNode: null,
+        listeners: {},
+        textContent: '',
+        disabled: false,
+        setAttribute(k, v) { this.attrs[k] = String(v) },
+        getAttribute(k) { return this.attrs[k] ?? null },
+        appendChild(child) {
+          child.parentNode = this
+          this.children.push(child)
+          return child
+        },
+        remove() {
+          if (!this.parentNode) return
+          const i = this.parentNode.children.indexOf(this)
+          if (i >= 0) this.parentNode.children.splice(i, 1)
+          this.parentNode = null
+        },
+        addEventListener(ev, fn) {
+          if (!this.listeners[ev]) this.listeners[ev] = []
+          this.listeners[ev].push(fn)
+        },
+        click() {
+          for (const fn of this.listeners.click || []) fn({ preventDefault() {}, stopPropagation() {} })
+        },
+      }
+      return el
+    }
+    const collectText = (node) => [node.textContent || '', ...node.children.map(collectText)].join(' ')
+    const findButtons = (node) => {
+      const out = node.tagName === 'BUTTON' ? [node] : []
+      for (const c of node.children) out.push(...findButtons(c))
+      return out
+    }
+
+    const body = makeEl('body')
+    let lastEs = null
+    const fetchCalls = []
+    let loadedMod = null
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(entry) { loadedMod = entry.factory() },
+        },
+      },
+      document: {
+        hidden: false,
+        body,
+        createElement: makeEl,
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      EventSource: class FakeEventSource {
+        constructor(url) {
+          this.url = url
+          this.closed = false
+          lastEs = this
+        }
+        close() { this.closed = true }
+      },
+      fetch: async (url, opts) => {
+        fetchCalls.push({ url, opts })
+        return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      },
+      setTimeout,
+      clearTimeout,
+      Promise,
+    }
+    vm.runInNewContext(clientSrc, sandbox)
+
+    const clientDisposers = []
+    const openedSessions = []
+    loadedMod.apply({
+      uiWorkspace: { openSession(id) { openedSessions.push(id) } },
+      effect(fn) {
+        const d = fn()
+        if (typeof d === 'function') clientDisposers.push(d)
+      },
+    })
+
+    // 1. Downloading toast appears
+    lastEs.onmessage({
+      data: JSON.stringify({
+        type: 'pet-status',
+        status: { phase: 'downloading', title: '正在下载小鲸娘', message: '已下载 40%', logPath: '/tmp/plugin.log', canRetry: false, updatedAt: 1 },
+      }),
+    })
+    const downloadingToastOk = body.children.length === 1 && collectText(body.children[0]).includes('正在下载小鲸娘')
+
+    // 2. Error toast shows logPath + 重试 button + 关闭 button; clicking 重试 POSTs /dsh-whale-pet/retry
+    lastEs.onmessage({
+      data: JSON.stringify({
+        type: 'pet-status',
+        status: { phase: 'error', title: '启动失败', message: '无法连接 GitHub', logPath: 'C:\\Users\\a\\.dsh\\whale-pet\\plugin.log', canRetry: true, updatedAt: 2 },
+      }),
+    })
+    const errToast = body.children[0]
+    const errText = errToast ? collectText(errToast) : ''
+    const btns = errToast ? findButtons(errToast) : []
+    const retryBtn = btns.find((b) => b.textContent.includes('重试'))
+    const closeBtn = btns.find((b) => b.textContent.includes('关闭'))
+    retryBtn?.click()
+    await new Promise((r) => setTimeout(r, 20))
+    const retryFetchOk = fetchCalls.some((c) => c.url === '/dsh-whale-pet/retry' && c.opts?.method === 'POST')
+
+    // 3. Running status auto-removes toast
+    lastEs.onmessage({
+      data: JSON.stringify({
+        type: 'pet-status',
+        status: { phase: 'running', title: '运行中', message: '', logPath: '/tmp/plugin.log', canRetry: false, updatedAt: 3 },
+      }),
+    })
+    const autoRemovedOk = body.children.length === 0
+
+    // 4. Error toast -> 关闭 button dismisses, and dispose cleans up mounted toast
+    lastEs.onmessage({
+      data: JSON.stringify({
+        type: 'pet-status',
+        status: { phase: 'error', title: '再次出错', message: 'test', logPath: '/tmp/plugin.log', canRetry: false, updatedAt: 4 },
+      }),
+    })
+    const closeBtn2 = body.children[0] ? findButtons(body.children[0]).find((b) => b.textContent.includes('关闭')) : null
+    closeBtn2?.click()
+    const dismissedOk = body.children.length === 0
+
+    lastEs.onmessage({
+      data: JSON.stringify({
+        type: 'pet-status',
+        status: { phase: 'unsupported', title: '不支持', message: 'Intel Mac', logPath: '/tmp/plugin.log', canRetry: false, updatedAt: 5 },
+      }),
+    })
+    const mountedBeforeDispose = body.children.length === 1
+    for (const d of clientDisposers) d()
+    const cleanedOnDispose = body.children.length === 0
+
+    check('lib/client.js renders downloading/error/unsupported toast, posts /dsh-whale-pet/retry, and cleans up on running/close/dispose',
+      downloadingToastOk &&
+      errText.includes('C:\\Users\\a\\.dsh\\whale-pet\\plugin.log') &&
+      Boolean(retryBtn) && Boolean(closeBtn) &&
+      retryFetchOk && autoRemovedOk && dismissedOk && mountedBeforeDispose && cleanedOnDispose,
+      `dl=${downloadingToastOk}, retry=${retryFetchOk}, autoRm=${autoRemovedOk}, dismiss=${dismissedOk}, dispose=${cleanedOnDispose}`)
+  }
+}
+
+try { rmSync(DEFAULT_TEST_LOG_DIR, { recursive: true, force: true }) } catch {}
 
 console.log(`\nSUMMARY: ${passed} passed, ${failed} failed`)
 process.exit(failed ? 1 : 0)

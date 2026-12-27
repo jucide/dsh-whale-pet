@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import * as downloader from '../lib/runtime-downloader.js'
 import {
   OFFICIAL_RELEASE_BASE,
   ensureDesktopPetBinary,
@@ -62,7 +63,17 @@ function resolveOpensslBin() {
 }
 
 // Ensure ambient sandbox/host proxy variables do not hijack loopback mock servers
-for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy']) {
+for (const key of [
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'NO_PROXY',
+  'no_proxy',
+  'DSH_WHALE_PET_DISABLE_MIRROR_FALLBACK',
+]) {
   delete process.env[key]
 }
 
@@ -1429,6 +1440,776 @@ try {
         else process.env[k] = v
       }
       await closeServer(server)
+    }
+  })
+
+  console.log('\n== 6. Windows Proxy, DNS Fake-IP, Mirrors, Retries, Idle Timeout, Junctions & Diagnostics ==')
+
+  await runTest('treats empty/whitespace env vars as unset and honors DSH_HOME for default cacheRoot', async () => {
+    const payload = Buffer.from('MZ-dsh-home-binary')
+    const hash = sha256Hex(payload)
+    let seenUserAgent = ''
+    const server = http.createServer((req, res) => {
+      seenUserAgent = String(req.headers['user-agent'] || '')
+      if (req.url === '/v1.1.1/whale-pet-win32-x64.exe') {
+        res.writeHead(200, { 'Content-Length': payload.length })
+        res.end(payload)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    const { url } = await listenServer(server)
+    const dshHome = trackedTmp('dsh-home-env-')
+    const saved = {
+      DSH_HOME: process.env.DSH_HOME,
+      DSH_WHALE_PET_CACHE_DIR: process.env.DSH_WHALE_PET_CACHE_DIR,
+      DSH_WHALE_PET_RELEASE_BASE_URL: process.env.DSH_WHALE_PET_RELEASE_BASE_URL,
+      DSH_WHALE_PET_DISABLE_MIRROR_FALLBACK: process.env.DSH_WHALE_PET_DISABLE_MIRROR_FALLBACK,
+    }
+    try {
+      // Empty/whitespace DSH_WHALE_PET_CACHE_DIR must fall back to join(DSH_HOME, 'whale-pet', 'bin')
+      process.env.DSH_HOME = `  ${dshHome}  `
+      process.env.DSH_WHALE_PET_CACHE_DIR = '   '
+      process.env.DSH_WHALE_PET_RELEASE_BASE_URL = url
+      const res = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        releaseBaseUrl: '   ',
+        officialReleaseBaseUrl: url,
+        allowHttpLoopback: true,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      assert.equal(res.ok, true, `Expected DSH_HOME download to succeed: ${res.error}`)
+      assert.equal(res.executablePath, join(dshHome, 'whale-pet', 'bin', 'v1.1.1', 'whale-pet-win32-x64.exe'))
+      assert.equal(seenUserAgent, 'dsh-whale-pet-downloader/1.1.1')
+
+      // Empty/whitespace DSH_WHALE_PET_RELEASE_BASE_URL must fall back to OFFICIAL_RELEASE_BASE (not "")
+      process.env.DSH_WHALE_PET_RELEASE_BASE_URL = '   '
+      process.env.DSH_WHALE_PET_DISABLE_MIRROR_FALLBACK = '1'
+      const events = []
+      const ac = new AbortController()
+      const emptyBaseRes = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-empty-base-cache-'),
+        allowHttpLoopback: false,
+        signal: ac.signal,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        onDiagnostic(ev) {
+          events.push(ev)
+          if (ev.stage === 'download-start') ac.abort()
+        },
+      })
+      assert.equal(emptyBaseRes.ok, false)
+      const startEv = events.find((e) => e.stage === 'download-start')
+      assert.ok(startEv, 'Expected download-start diagnostic event')
+      assert.equal(
+        startEv.detail?.url,
+        `${OFFICIAL_RELEASE_BASE}/v1.1.1/whale-pet-win32-x64.exe`,
+      )
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      await closeServer(server)
+    }
+  })
+
+  await runTest('parseWindowsRegistryProxyOutput and resolveWindowsSystemProxy handle enable, formats, and overrides', () => {
+    assert.equal(typeof downloader.parseWindowsRegistryProxyOutput, 'function')
+    assert.equal(typeof downloader.resolveWindowsSystemProxy, 'function')
+
+    const disabledReg = [
+      'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+      '    ProxyEnable    REG_DWORD    0x0',
+      '    ProxyServer    REG_SZ    127.0.0.1:7890',
+    ].join('\r\n')
+    const parsedDisabled = downloader.parseWindowsRegistryProxyOutput(disabledReg)
+    assert.equal(parsedDisabled.enabled, false)
+    assert.equal(downloader.resolveWindowsSystemProxy('https://github.com/a', disabledReg), null)
+
+    const bareReg = [
+      'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    127.0.0.1:7890',
+      '    ProxyOverride    REG_SZ    localhost;127.*;*.corp.local;<local>',
+    ].join('\r\n')
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/jucide/dsh-whale-pet', bareReg),
+      'http://127.0.0.1:7890',
+    )
+    assert.equal(downloader.resolveWindowsSystemProxy('http://intranet/pkg', bareReg), null)
+    assert.equal(downloader.resolveWindowsSystemProxy('https://localhost/pkg', bareReg), null)
+    assert.equal(downloader.resolveWindowsSystemProxy('http://127.0.0.1:8080/pkg', bareReg), null)
+    assert.equal(downloader.resolveWindowsSystemProxy('https://api.corp.local/pkg', bareReg), null)
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://notcorp.local/pkg', bareReg),
+      'http://127.0.0.1:7890',
+    )
+
+    const schemeReg = [
+      '    ProxyEnable    REG_DWORD    1',
+      '    ProxyServer    REG_SZ    http://127.0.0.1:7899',
+    ].join('\n')
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/x', schemeReg),
+      'http://127.0.0.1:7899',
+    )
+
+    const protoMapReg = [
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7891',
+    ].join('\r\n')
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('http://example.com/a', protoMapReg),
+      'http://127.0.0.1:7890',
+    )
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/a', protoMapReg),
+      'http://127.0.0.1:7891',
+    )
+  })
+
+  await runTest('supports ALL_PROXY, rejects socks* with Chinese hint, uses _readWindowsSystemProxy, and never leaks proxy credentials', async () => {
+    const payload = Buffer.from('MZ-win-proxy-ok')
+    const hash = sha256Hex(payload)
+    let forwardAuthHeader = ''
+    let forwardHits = 0
+    const targetServer = http.createServer((req, res) => {
+      if (req.url === '/v1.1.1/whale-pet-win32-x64.exe') {
+        res.writeHead(200, { 'Content-Length': payload.length })
+        res.end(payload)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    const ts = await listenServer(targetServer)
+
+    const proxyServer = http.createServer((req, res) => {
+      forwardHits++
+      forwardAuthHeader = String(req.headers['proxy-authorization'] || '')
+      const targetUrl = new URL(req.url)
+      const up = http.request({
+        hostname: targetUrl.hostname,
+        port: targetUrl.port,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: 'GET',
+      }, (upRes) => {
+        res.writeHead(upRes.statusCode || 502, upRes.headers)
+        upRes.pipe(res)
+      })
+      up.on('error', () => { res.writeHead(502); res.end() })
+      up.end()
+    })
+    const ps = await listenServer(proxyServer)
+
+    const saved = {
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      ALL_PROXY: process.env.ALL_PROXY,
+      NO_PROXY: process.env.NO_PROXY,
+    }
+    try {
+      delete process.env.HTTP_PROXY
+      delete process.env.HTTPS_PROXY
+      delete process.env.NO_PROXY
+
+      // 1) ALL_PROXY with socks5:// must fail with clear Chinese hint and zero credential leakage
+      process.env.ALL_PROXY = 'socks5://alice:SuperSecretPass99@127.0.0.1:1080'
+      const socksEvents = []
+      const socksRes = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-socks-cache-'),
+        releaseBaseUrl: ts.url,
+        officialReleaseBaseUrl: ts.url,
+        allowHttpLoopback: true,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        onDiagnostic: (ev) => socksEvents.push(ev),
+      })
+      assert.equal(socksRes.ok, false)
+      assert.match(String(socksRes.error || ''), /SOCKS|混合端口|HTTPS_PROXY=http:\/\//i)
+      assert.equal(String(socksRes.error || '').includes('SuperSecretPass99'), false)
+      assert.equal(JSON.stringify(socksEvents).includes('SuperSecretPass99'), false)
+
+      // 2) ALL_PROXY with http://user:pass@... works and strips credentials from diagnostics
+      process.env.ALL_PROXY = `http://alice:TopSecretProxy42@127.0.0.1:${ps.port}`
+      const allProxyEvents = []
+      const allProxyRes = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-allproxy-cache-'),
+        releaseBaseUrl: ts.url,
+        officialReleaseBaseUrl: ts.url,
+        allowHttpLoopback: true,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        onDiagnostic: (ev) => allProxyEvents.push(ev),
+      })
+      assert.equal(allProxyRes.ok, true, `ALL_PROXY http forward failed: ${allProxyRes.error}`)
+      assert.equal(forwardHits, 1)
+      assert.equal(
+        forwardAuthHeader,
+        `Basic ${Buffer.from('alice:TopSecretProxy42').toString('base64')}`,
+      )
+      assert.equal(JSON.stringify(allProxyEvents).includes('TopSecretProxy42'), false)
+      assert.equal(JSON.stringify(allProxyEvents).includes('alice'), false)
+
+      // 3) When env proxies are unset, _readWindowsSystemProxy is queried and used
+      delete process.env.ALL_PROXY
+      const winSysEvents = []
+      const winSysRes = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-winsys-cache-'),
+        releaseBaseUrl: ts.url,
+        officialReleaseBaseUrl: ts.url,
+        allowHttpLoopback: true,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        _readWindowsSystemProxy: () => [
+          'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+          '    ProxyEnable    REG_DWORD    0x1',
+          `    ProxyServer    REG_SZ    127.0.0.1:${ps.port}`,
+        ].join('\r\n'),
+        onDiagnostic: (ev) => winSysEvents.push(ev),
+      })
+      assert.equal(winSysRes.ok, true, `Windows system proxy failed: ${winSysRes.error}`)
+      assert.equal(forwardHits, 2)
+      const startEv = winSysEvents.find((e) => e.stage === 'download-start')
+      assert.equal(startEv?.detail?.proxyMode, 'windows-system')
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      await closeServer(proxyServer)
+      await closeServer(targetServer)
+    }
+  })
+
+  await runTest('makeSafeLookup filters dual-stack Teredo/NAT64 and supports TUN Fake-IP while blocking SSRF ranges', async () => {
+    assert.equal(typeof downloader.makeSafeLookup, 'function')
+
+    const callLookup = (lookup, host, opts = {}) => new Promise((resolveLookup, rejectLookup) => {
+      lookup(host, opts, (err, addr, family) => {
+        if (err) rejectLookup(err)
+        else resolveLookup(opts.all ? addr : { address: addr, family })
+      })
+    })
+
+    // 1) Dual-stack: Teredo + NAT64 + public IPv4 -> returns valid public IPv4 instead of aborting
+    const dualLookup = downloader.makeSafeLookup('github.com', {
+      allowLoopback: false,
+      allowFakeIp: false,
+      lookupFn: (_h, _o, cb) => cb(null, [
+        { address: '2001:0000:4136:e378:8000:63bf:3fff:fdd2', family: 6 },
+        { address: '64:ff9b::8c52:7904', family: 6 },
+        { address: '140.82.121.4', family: 4 },
+      ]),
+    })
+    assert.deepEqual(await callLookup(dualLookup, 'github.com'), { address: '140.82.121.4', family: 4 })
+    assert.deepEqual(await callLookup(dualLookup, 'github.com', { all: true }), [{ address: '140.82.121.4', family: 4 }])
+
+    // 2) TUN Fake-IP 198.18.0.0/15: blocked when allowFakeIp=false, allowed when allowFakeIp=true
+    const fakeIpBlocked = downloader.makeSafeLookup('github.com', {
+      allowLoopback: false,
+      allowFakeIp: false,
+      lookupFn: (_h, _o, cb) => cb(null, [{ address: '198.18.0.10', family: 4 }]),
+    })
+    await assert.rejects(() => callLookup(fakeIpBlocked, 'github.com'), /refusing|private/i)
+
+    const fakeIpAllowed = downloader.makeSafeLookup('github.com', {
+      allowLoopback: false,
+      allowFakeIp: true,
+      lookupFn: (_h, _o, cb) => cb(null, [{ address: '198.18.0.10', family: 4 }]),
+    })
+    assert.deepEqual(await callLookup(fakeIpAllowed, 'github.com'), { address: '198.18.0.10', family: 4 })
+
+    // 3) When both public IP and Fake-IP exist, prefer standard public IP
+    const preferPublic = downloader.makeSafeLookup('github.com', {
+      allowLoopback: false,
+      allowFakeIp: true,
+      lookupFn: (_h, _o, cb) => cb(null, [
+        { address: '198.18.0.10', family: 4 },
+        { address: '140.82.121.4', family: 4 },
+      ]),
+    })
+    assert.deepEqual(await callLookup(preferPublic, 'github.com'), { address: '140.82.121.4', family: 4 })
+
+    // 4) Even with allowFakeIp=true, ALL real private/loopback/link-local/CGNAT/ULA SSRF ranges are rejected
+    const ssrfIps = [
+      { address: '127.0.0.1', family: 4 },
+      { address: '10.0.0.1', family: 4 },
+      { address: '172.16.0.1', family: 4 },
+      { address: '192.168.1.1', family: 4 },
+      { address: '169.254.169.254', family: 4 },
+      { address: '100.64.0.1', family: 4 },
+      { address: '::1', family: 6 },
+      { address: 'fe80::1', family: 6 },
+      { address: 'fc00::1', family: 6 },
+      { address: 'fd12:3456::1', family: 6 },
+    ]
+    for (const entry of ssrfIps) {
+      const l = downloader.makeSafeLookup('github.com', {
+        allowLoopback: false,
+        allowFakeIp: true,
+        lookupFn: (_h, _o, cb) => cb(null, [entry]),
+      })
+      await assert.rejects(() => callLookup(l, 'github.com'), /refusing|private|loopback/i, `Expected ${entry.address} to be rejected`)
+    }
+  })
+
+  await runTest('retries transient network/5xx errors once and falls back to pinned-SHA-256 mirrors', async () => {
+    assert.equal(Array.isArray(downloader.DEFAULT_FALLBACK_MIRRORS), true)
+    assert.equal(downloader.DEFAULT_FALLBACK_MIRRORS.length >= 2, true)
+
+    const payload = Buffer.from('MZ-retry-and-mirror-ok')
+    const hash = sha256Hex(payload)
+
+    // Part A: Transient 503 once -> retries and succeeds
+    let flakyHits = 0
+    const flakyServer = http.createServer((req, res) => {
+      flakyHits++
+      if (flakyHits === 1) {
+        res.writeHead(503)
+        res.end('Service Unavailable')
+        return
+      }
+      res.writeHead(200, { 'Content-Length': payload.length })
+      res.end(payload)
+    })
+    const fs1 = await listenServer(flakyServer)
+
+    // Part B: Transient ECONNRESET once -> retries and succeeds
+    let resetHits = 0
+    const resetServer = http.createServer((req, res) => {
+      resetHits++
+      if (resetHits === 1) {
+        req.socket.destroy()
+        return
+      }
+      res.writeHead(200, { 'Content-Length': payload.length })
+      res.end(payload)
+    })
+    const rs1 = await listenServer(resetServer)
+
+    // Part C: Direct server always returns 502 -> falls back to pinned mirror
+    let deadHits = 0
+    const badDirect = http.createServer((req, res) => {
+      deadHits++
+      res.writeHead(502)
+      res.end('Bad Gateway')
+    })
+    const bd = await listenServer(badDirect)
+
+    let mirrorSumsHits = 0
+    let mirrorBinHits = 0
+    const goodMirror = http.createServer((req, res) => {
+      if (req.url === '/v1.1.1/SHA256SUMS.txt') {
+        mirrorSumsHits++
+        res.writeHead(200)
+        res.end(`${'f'.repeat(64)}  whale-pet-win32-x64.exe\n`)
+        return
+      }
+      if (req.url === '/v1.1.1/whale-pet-win32-x64.exe') {
+        mirrorBinHits++
+        res.writeHead(200, { 'Content-Length': payload.length })
+        res.end(payload)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    const gm = await listenServer(goodMirror)
+
+    const evilMirror = http.createServer((req, res) => {
+      if (req.url === '/v1.1.1/SHA256SUMS.txt') {
+        mirrorSumsHits++
+        res.writeHead(200)
+        res.end(`${sha256Hex('evil')}  whale-pet-win32-x64.exe\n`)
+        return
+      }
+      res.writeHead(200)
+      res.end('evil')
+    })
+    const em = await listenServer(evilMirror)
+
+    try {
+      const retryEvents = []
+      const rRetry = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-retry-cache-'),
+        releaseBaseUrl: fs1.url,
+        officialReleaseBaseUrl: fs1.url,
+        allowHttpLoopback: true,
+        _retryDelayMs: 10,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        onDiagnostic: (ev) => retryEvents.push(ev),
+      })
+      assert.equal(rRetry.ok, true, `Transient 503 retry failed: ${rRetry.error}`)
+      assert.equal(flakyHits, 2)
+      assert.equal(retryEvents.some((e) => e.stage === 'retry'), true)
+      assert.equal(retryEvents.some((e) => e.stage === 'download-ok'), true)
+
+      const rReset = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-reset-cache-'),
+        releaseBaseUrl: rs1.url,
+        officialReleaseBaseUrl: rs1.url,
+        allowHttpLoopback: true,
+        _retryDelayMs: 10,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      assert.equal(rReset.ok, true, `Transient ECONNRESET retry failed: ${rReset.error}`)
+      assert.equal(resetHits, 2)
+
+      // Pinned mirror fallback succeeds when direct returns 502 (and rejects tampered mirror 1 -> succeeds on mirror 2)
+      const mirrorEvents = []
+      const cacheMirror = trackedTmp('dsh-mirror-cache-')
+      const rMirror = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: cacheMirror,
+        releaseBaseUrl: bd.url,
+        officialReleaseBaseUrl: bd.url,
+        allowHttpLoopback: true,
+        _retryDelayMs: 10,
+        _fallbackMirrors: [em.url, gm.url],
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        onDiagnostic: (ev) => mirrorEvents.push(ev),
+      })
+      assert.equal(rMirror.ok, true, `Pinned mirror fallback failed: ${rMirror.error}`)
+      assert.equal(deadHits, 2) // initial + 1 retry
+      assert.equal(mirrorBinHits, 1)
+      assert.equal(mirrorSumsHits, 0, 'Must NEVER request SHA256SUMS.txt from fallback mirror')
+      assert.equal(mirrorEvents.some((e) => e.stage === 'mirror-fallback'), true)
+
+      // Cache-hit diagnostic fires on second call
+      const cacheEvents = []
+      const rCache = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: cacheMirror,
+        releaseBaseUrl: bd.url,
+        officialReleaseBaseUrl: bd.url,
+        allowHttpLoopback: true,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        onDiagnostic: (ev) => cacheEvents.push(ev),
+      })
+      assert.equal(rCache.ok, true)
+      assert.equal(rCache.source, 'cache')
+      assert.equal(cacheEvents.some((e) => e.stage === 'cache-hit'), true)
+
+      // Tampered-only mirror is rejected strictly against pinned SHA-256
+      const errEvents = []
+      const rEvil = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-evil-mirror-cache-'),
+        releaseBaseUrl: bd.url,
+        officialReleaseBaseUrl: bd.url,
+        allowHttpLoopback: true,
+        _retryDelayMs: 10,
+        _fallbackMirrors: [em.url],
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        onDiagnostic: (ev) => errEvents.push(ev),
+      })
+      assert.equal(rEvil.ok, false)
+      assert.equal(errEvents.some((e) => e.stage === 'download-error'), true)
+
+      // DSH_WHALE_PET_DISABLE_MIRROR_FALLBACK=1 disables fallback mirrors
+      process.env.DSH_WHALE_PET_DISABLE_MIRROR_FALLBACK = '1'
+      try {
+        const beforeMirrorHits = mirrorBinHits
+        const rDisabled = await ensureDesktopPetBinary({
+          version: '1.1.1',
+          platform: 'win32',
+          arch: 'x64',
+          pkgRoot: trackedTmp('dsh-pkg-'),
+          cacheRoot: trackedTmp('dsh-nomirror-cache-'),
+          releaseBaseUrl: bd.url,
+          officialReleaseBaseUrl: bd.url,
+          allowHttpLoopback: true,
+          _retryDelayMs: 10,
+          _fallbackMirrors: [gm.url],
+          checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        })
+        assert.equal(rDisabled.ok, false)
+        assert.equal(mirrorBinHits, beforeMirrorHits)
+      } finally {
+        delete process.env.DSH_WHALE_PET_DISABLE_MIRROR_FALLBACK
+      }
+
+      // Unpinned release must NEVER use fallback mirrors
+      const beforeUnpinnedHits = mirrorBinHits
+      const rUnpinned = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-unpinned-nomirror-cache-'),
+        releaseBaseUrl: bd.url,
+        officialReleaseBaseUrl: bd.url,
+        allowHttpLoopback: true,
+        _retryDelayMs: 10,
+        _fallbackMirrors: [gm.url],
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': {} } },
+      })
+      assert.equal(rUnpinned.ok, false)
+      assert.equal(mirrorBinHits, beforeUnpinnedHits)
+      assert.equal(mirrorSumsHits, 0)
+    } finally {
+      await closeServer(flakyServer)
+      await closeServer(resetServer)
+      await closeServer(badDirect)
+      await closeServer(goodMirror)
+      await closeServer(evilMirror)
+    }
+  })
+
+  await runTest('supports idle stream timeout resetting on chunks while timing out stalled streams fast', async () => {
+    const chunks = [Buffer.from('chunk1-'), Buffer.from('chunk2-'), Buffer.from('chunk3-'), Buffer.from('chunk4-ok')]
+    const fullPayload = Buffer.concat(chunks)
+    const hash = sha256Hex(fullPayload)
+
+    const trickleServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Length': fullPayload.length })
+      let idx = 0
+      const sendNext = () => {
+        if (idx >= chunks.length) {
+          res.end()
+          return
+        }
+        res.write(chunks[idx++])
+        setTimeout(sendNext, 60)
+      }
+      sendNext()
+    })
+    const ts = await listenServer(trickleServer)
+
+    const stallServer = http.createServer((req, res) => {
+      res.writeHead(200)
+      res.write('stalled-partial')
+    })
+    const st = await listenServer(stallServer)
+
+    try {
+      const rOk = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-trickle-cache-'),
+        releaseBaseUrl: ts.url,
+        officialReleaseBaseUrl: ts.url,
+        allowHttpLoopback: true,
+        idleTimeoutMs: 160,
+        timeoutMs: 3000,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      assert.equal(rOk.ok, true, `Trickle download should succeed when chunks reset idle timer: ${rOk.error}`)
+
+      const t0 = Date.now()
+      const rStall = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-stall-cache-'),
+        releaseBaseUrl: st.url,
+        officialReleaseBaseUrl: st.url,
+        allowHttpLoopback: true,
+        idleTimeoutMs: 150,
+        timeoutMs: 4000,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      const elapsed = Date.now() - t0
+      assert.equal(rStall.ok, false)
+      assert.equal(elapsed < 1500, true, `Stalled stream waited too long (${elapsed}ms); idle timeout did not trigger`)
+    } finally {
+      await closeServer(trickleServer)
+      await closeServer(stallServer)
+    }
+  })
+
+  await runTest('Windows ensureSafeDir allows parent .dsh NTFS junction above cacheRoot while blocking symlinks at/below cacheRoot', async () => {
+    const payload = Buffer.from('MZ-junction-ok')
+    const hash = sha256Hex(payload)
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Length': payload.length })
+      res.end(payload)
+    })
+    const { url } = await listenServer(server)
+    const savedDshHome = process.env.DSH_HOME
+    try {
+      const parentTmp = trackedTmp('dsh-junc-parent-')
+      const realDsh = trackedTmp('dsh-junc-real-')
+      const dshLink = join(parentTmp, '.dsh')
+      makeSymlink(realDsh, dshLink, true)
+      process.env.DSH_HOME = dshLink
+
+      // 1) Junction at .dsh (parent anchor above cacheRoot) is allowed on Windows
+      const okRes = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        releaseBaseUrl: url,
+        officialReleaseBaseUrl: url,
+        allowHttpLoopback: true,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      assert.equal(okRes.ok, true, `Expected Windows .dsh junction parent to succeed: ${okRes.error}`)
+      assert.equal(okRes.executablePath, join(dshLink, 'whale-pet', 'bin', 'v1.1.1', 'whale-pet-win32-x64.exe'))
+
+      // 2) Symlink AT cacheRoot (whale-pet/bin) underneath the .dsh junction MUST STILL be rejected
+      const parentTmp2 = trackedTmp('dsh-junc-parent2-')
+      const realDsh2 = trackedTmp('dsh-junc-real2-')
+      const evilBinTarget = trackedTmp('dsh-junc-evil-')
+      mkdirSync(join(realDsh2, 'whale-pet'), { recursive: true })
+      makeSymlink(evilBinTarget, join(realDsh2, 'whale-pet', 'bin'), true)
+      const dshLink2 = join(parentTmp2, '.dsh')
+      makeSymlink(realDsh2, dshLink2, true)
+      process.env.DSH_HOME = dshLink2
+
+      const badRes = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        releaseBaseUrl: url,
+        officialReleaseBaseUrl: url,
+        allowHttpLoopback: true,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      assert.equal(badRes.ok, false)
+      assert.match(String(badRes.error || ''), /symlink/i)
+    } finally {
+      if (savedDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = savedDshHome
+      await closeServer(server)
+    }
+  })
+
+  await runTest('redirected HTTPS CONNECT proxy opens fresh non-pooled tunnel per redirect hop', async () => {
+    const certDir = trackedTmp('dsh-proxy-redir-cert-')
+    const opensslBin = resolveOpensslBin()
+    let hasOpenssl = Boolean(opensslBin)
+    if (hasOpenssl) {
+      try {
+        execFileSync(opensslBin, [
+          'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+          '-keyout', join(certDir, 'key.pem'),
+          '-out', join(certDir, 'cert.pem'),
+          '-days', '1',
+          '-subj', '/CN=redir-origin.invalid',
+          '-addext', 'subjectAltName=DNS:redir-origin.invalid,DNS:cdn-target.invalid',
+        ], { stdio: 'ignore' })
+      } catch {
+        hasOpenssl = false
+      }
+    }
+    if (!hasOpenssl) {
+      if (process.env.CI === 'true') {
+        assert.fail('openssl is required in CI for redirected CONNECT proxy test')
+      }
+      console.warn('    [WARN] openssl unavailable — skipping redirected CONNECT proxy test')
+      return
+    }
+    const payload = Buffer.from('MZ-redirected-connect-ok')
+    const hash = sha256Hex(payload)
+    const tlsOpts = {
+      key: readFileSync(join(certDir, 'key.pem')),
+      cert: readFileSync(join(certDir, 'cert.pem')),
+    }
+    const originServer = https.createServer(tlsOpts, (req, res) => {
+      res.writeHead(302, { Location: 'https://cdn-target.invalid/assets/whale-pet-win32-x64.exe' })
+      res.end()
+    })
+    const cdnServer = https.createServer(tlsOpts, (req, res) => {
+      res.writeHead(200, { 'Content-Length': payload.length })
+      res.end(payload)
+    })
+    const osrv = await listenServer(originServer)
+    const csrv = await listenServer(cdnServer)
+    const connectAuthorities = []
+    const openSockets = []
+    const proxyServer = http.createServer()
+    proxyServer.on('connect', (req, clientSocket, head) => {
+      openSockets.push(clientSocket)
+      const auth = String(req.url || '')
+      connectAuthorities.push(auth)
+      const port = auth === 'redir-origin.invalid:443' ? osrv.port : csrv.port
+      const targetSocket = net.connect(port, '127.0.0.1', () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head.length) targetSocket.write(head)
+        targetSocket.pipe(clientSocket)
+        clientSocket.pipe(targetSocket)
+      })
+      openSockets.push(targetSocket)
+      targetSocket.on('error', () => clientSocket.destroy())
+      clientSocket.on('error', () => targetSocket.destroy())
+    })
+    const ps = await listenServer(proxyServer)
+    try {
+      const pkgRoot = trackedTmp('dsh-pkg-')
+      const cacheRoot = trackedTmp('dsh-redir-connect-cache-')
+      const script = `
+        import { ensureDesktopPetBinary } from ${JSON.stringify(DOWNLOADER_MODULE_URL)};
+        const res = await ensureDesktopPetBinary({
+          version: '1.1.1',
+          platform: 'win32',
+          arch: 'x64',
+          pkgRoot: ${JSON.stringify(pkgRoot)},
+          cacheRoot: ${JSON.stringify(cacheRoot)},
+          releaseBaseUrl: 'https://redir-origin.invalid',
+          officialReleaseBaseUrl: 'https://redir-origin.invalid',
+          allowHttpLoopback: false,
+          timeoutMs: 4000,
+          checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': ${JSON.stringify(hash)} } } },
+        });
+        console.log(JSON.stringify(res));
+      `
+      const { stdout: out } = await runNodeAsync(['--input-type=module', '-e', script], {
+        ...process.env,
+        NODE_EXTRA_CA_CERTS: join(certDir, 'cert.pem'),
+        HTTPS_PROXY: ps.url,
+        NO_PROXY: '',
+      })
+      const parsed = JSON.parse(out.trim())
+      assert.equal(parsed.ok, true, `Redirected CONNECT proxy failed: ${parsed.error}`)
+      assert.deepEqual(connectAuthorities, ['redir-origin.invalid:443', 'cdn-target.invalid:443'])
+    } finally {
+      for (const s of openSockets) {
+        try { s.destroy() } catch {}
+      }
+      await closeServer(proxyServer)
+      await closeServer(originServer)
+      await closeServer(cdnServer)
     }
   })
 } finally {

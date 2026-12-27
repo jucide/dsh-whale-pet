@@ -3,15 +3,23 @@
 import { BUILT_IN_PETS, DEFAULT_SETTINGS, normalizeSettings } from './constants.js';
 import { spriteCache } from './sprite-renderer.js';
 
-const tauriGlobal = typeof window !== 'undefined' ? window.__TAURI__ || null : null;
-const invoke = (cmd, args = {}) =>
-  tauriGlobal && tauriGlobal.core && typeof tauriGlobal.core.invoke === 'function'
-    ? tauriGlobal.core.invoke(cmd, args)
+function getTauriGlobal() {
+  return typeof window !== 'undefined' ? window.__TAURI__ || null : null;
+}
+
+const invoke = (cmd, args = {}) => {
+  const tauri = getTauriGlobal();
+  return tauri && tauri.core && typeof tauri.core.invoke === 'function'
+    ? tauri.core.invoke(cmd, args)
     : Promise.resolve(null);
-const listen = (event, handler) =>
-  tauriGlobal && tauriGlobal.event && typeof tauriGlobal.event.listen === 'function'
-    ? tauriGlobal.event.listen(event, handler)
+};
+
+const listen = (event, handler) => {
+  const tauri = getTauriGlobal();
+  return tauri && tauri.event && typeof tauri.event.listen === 'function'
+    ? tauri.event.listen(event, handler)
     : Promise.resolve(() => {});
+};
 
 spriteCache.setInvoke(invoke);
 
@@ -582,71 +590,100 @@ function bindEvents() {
 }
 
 async function bindTauriEvents() {
-  await listen('whale://settings-updated', (event) => {
-    const incoming = normalizeSettings(event.payload);
-    if (state.saveTimer !== null || state.isSaving || state.pendingSave || state.dirtyFields.size > 0) {
-      for (const key of state.dirtyFields) {
-        incoming[key] = state.settings[key];
+  try {
+    await listen('whale://settings-updated', (event) => {
+      const incoming = normalizeSettings(event.payload);
+      if (state.saveTimer !== null || state.isSaving || state.pendingSave || state.dirtyFields.size > 0) {
+        for (const key of state.dirtyFields) {
+          incoming[key] = state.settings[key];
+        }
       }
-    }
-    state.settings = incoming;
-    const activePetId = currentPet().id;
-    const selectionChanged =
-      state.prevSelectedPetId !== activePetId ||
-      state.prevPureMiniMode !== state.settings.pureMiniMode;
-    if (selectionChanged) {
-      renderHeader();
-      renderPetGallery();
-    }
-    renderControls(true);
-  });
-
-  await listen('whale://pets-updated', (event) => {
-    if (Array.isArray(event.payload) && event.payload.length > 0) {
-      const nextKey = petsKey(event.payload);
-      reconcilePetCache(state.pets, event.payload);
-      state.pets = event.payload;
-      if (nextKey !== state.prevPetsKey) {
+      state.settings = incoming;
+      const activePetId = currentPet().id;
+      const selectionChanged =
+        state.prevSelectedPetId !== activePetId ||
+        state.prevPureMiniMode !== state.settings.pureMiniMode;
+      if (selectionChanged) {
         renderHeader();
         renderPetGallery();
       }
-    }
-  });
+      renderControls(true);
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
 
-  await listen('whale://bridge-state', (event) => {
-    if (event.payload && typeof event.payload === 'object') {
-      state.bridge = {
-        connected: Boolean(event.payload.connected),
-        clientConnected: Boolean(event.payload.clientConnected),
-      };
-      renderBridgeStatus();
-    }
-  });
+  try {
+    await listen('whale://pets-updated', (event) => {
+      if (Array.isArray(event.payload) && event.payload.length > 0) {
+        const nextKey = petsKey(event.payload);
+        reconcilePetCache(state.pets, event.payload);
+        state.pets = event.payload;
+        if (nextKey !== state.prevPetsKey) {
+          renderHeader();
+          renderPetGallery();
+        }
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://bridge-state', (event) => {
+      if (event.payload && typeof event.payload === 'object') {
+        state.bridge = {
+          connected: Boolean(event.payload.connected),
+          clientConnected: Boolean(event.payload.clientConnected),
+        };
+        renderBridgeStatus();
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
 }
 
 async function bootstrap() {
-  const data = await invoke('get_bootstrap_state').catch(() => null);
-  if (data) {
-    if (data.settings) state.settings = normalizeSettings(data.settings);
-    if (Array.isArray(data.pets) && data.pets.length > 0) state.pets = data.pets;
-    if (data.capabilities) state.capabilities = { ...state.capabilities, ...data.capabilities };
-    if (data.shortcutLabel) state.shortcutLabel = data.shortcutLabel;
-    if (Number.isFinite(data.bridgePort)) state.bridgePort = data.bridgePort;
-    if (data.snapshot) {
-      state.bridge = {
-        connected: Boolean(data.snapshot.connected),
-        clientConnected: Boolean(data.snapshot.clientConnected),
-      };
+  try {
+    const data = await invoke('get_bootstrap_state').catch(() => null);
+    if (data) {
+      if (data.settings) state.settings = normalizeSettings(data.settings);
+      if (Array.isArray(data.pets) && data.pets.length > 0) state.pets = data.pets;
+      if (data.capabilities) state.capabilities = { ...state.capabilities, ...data.capabilities };
+      if (data.shortcutLabel) state.shortcutLabel = data.shortcutLabel;
+      if (Number.isFinite(data.bridgePort)) state.bridgePort = data.bridgePort;
+      if (data.snapshot) {
+        state.bridge = {
+          connected: Boolean(data.snapshot.connected),
+          clientConnected: Boolean(data.snapshot.clientConnected),
+        };
+      }
     }
+  } catch {
+    // Fall back to default settings if bootstrap IPC throws.
   }
 
-  renderHeader();
-  renderPetGallery();
-  renderControls();
-  renderBridgeStatus();
+  try {
+    renderHeader();
+    renderPetGallery();
+    renderControls();
+    renderBridgeStatus();
+  } catch {
+    // Keep interactive event bindings active even if a render step fails.
+  }
 
-  bindEvents();
-  await bindTauriEvents();
+  try {
+    bindEvents();
+  } catch {
+    // Ignore DOM event binding errors.
+  }
+
+  try {
+    await bindTauriEvents();
+  } catch {
+    // Ignore Tauri event binding errors.
+  }
 }
 
 bootstrap();

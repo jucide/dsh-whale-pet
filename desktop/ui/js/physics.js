@@ -22,10 +22,12 @@ function safeScale(monitor) {
   return s;
 }
 
-export function mascotRectInCanvas(settings, expandsUpward = true) {
+export function mascotRectInCanvas(settings, expandsUpward = true, canvasHeight = CANVAS_HEIGHT) {
+  const effectiveH =
+    Number.isFinite(canvasHeight) && canvasHeight > 0 ? Math.min(CANVAS_HEIGHT, canvasHeight) : CANVAS_HEIGHT;
   if (settings && settings.pureMiniMode) {
     const left = (CANVAS_WIDTH - PILL_WIDTH) / 2;
-    const top = expandsUpward ? CANVAS_HEIGHT - PILL_HEIGHT - EDGE_MARGIN_BOTTOM : EDGE_MARGIN_TOP;
+    const top = expandsUpward ? Math.max(0, effectiveH - PILL_HEIGHT - EDGE_MARGIN_BOTTOM) : EDGE_MARGIN_TOP;
     return { left, top, width: PILL_WIDTH, height: PILL_HEIGHT };
   }
   const width =
@@ -34,27 +36,29 @@ export function mascotRectInCanvas(settings, expandsUpward = true) {
       : 112;
   const height = mascotHeightPx(width);
   const left = (CANVAS_WIDTH - width) / 2;
-  const top = expandsUpward ? CANVAS_HEIGHT - height - PILL_GAP_AND_HEIGHT : EDGE_MARGIN_TOP;
+  const top = expandsUpward ? Math.max(0, effectiveH - height - PILL_GAP_AND_HEIGHT) : EDGE_MARGIN_TOP;
   return { left, top, width, height };
 }
 
-export function pillBottomInCanvas(settings, expandsUpward = true) {
-  const rect = mascotRectInCanvas(settings, expandsUpward);
+export function pillBottomInCanvas(settings, expandsUpward = true, canvasHeight = CANVAS_HEIGHT) {
+  const effectiveH =
+    Number.isFinite(canvasHeight) && canvasHeight > 0 ? Math.min(CANVAS_HEIGHT, canvasHeight) : CANVAS_HEIGHT;
+  const rect = mascotRectInCanvas(settings, expandsUpward, effectiveH);
   if (settings && settings.pureMiniMode) {
     return rect.top + rect.height;
   }
   if (expandsUpward) {
-    return CANVAS_HEIGHT - EDGE_MARGIN_BOTTOM;
+    return effectiveH - EDGE_MARGIN_BOTTOM;
   }
-  return Math.min(CANVAS_HEIGHT - EDGE_MARGIN_BOTTOM, rect.top + rect.height + PILL_OFFSET_DOWN);
+  return Math.min(effectiveH - EDGE_MARGIN_BOTTOM, rect.top + rect.height + PILL_OFFSET_DOWN);
 }
 
-export function panelBoundsPhysical(monitor, settings, expandsUpward = true) {
+export function panelBoundsPhysical(monitor, settings, expandsUpward = true, canvasHeight = CANVAS_HEIGHT) {
   const scale = safeScale(monitor);
   const full = monitor.full;
   const work = monitor.workArea || full;
-  const anchor = mascotRectInCanvas(settings, expandsUpward);
-  const pillBottom = pillBottomInCanvas(settings, expandsUpward);
+  const anchor = mascotRectInCanvas(settings, expandsUpward, canvasHeight);
+  const pillBottom = pillBottomInCanvas(settings, expandsUpward, canvasHeight);
 
   const minX = full.x - anchor.left * scale + 8 * scale;
   const maxX = full.x + full.width - (anchor.left + anchor.width) * scale - 8 * scale;
@@ -65,8 +69,8 @@ export function panelBoundsPhysical(monitor, settings, expandsUpward = true) {
   return { minX, maxX: normMaxX, minY, maxY: normMaxY };
 }
 
-export function clampOriginPhysical(winPosPhys, monitor, settings, expandsUpward = true) {
-  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward);
+export function clampOriginPhysical(winPosPhys, monitor, settings, expandsUpward = true, canvasHeight = CANVAS_HEIGHT) {
+  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward, canvasHeight);
   const rawX = winPosPhys && Number.isFinite(winPosPhys.x) ? winPosPhys.x : bounds.minX;
   const rawY = winPosPhys && Number.isFinite(winPosPhys.y) ? winPosPhys.y : bounds.minY;
   const x = Math.max(bounds.minX, Math.min(bounds.maxX, rawX));
@@ -74,12 +78,12 @@ export function clampOriginPhysical(winPosPhys, monitor, settings, expandsUpward
   return { x, y };
 }
 
-export function computeQuadrantFlip(winYPhys, monitor, settings, expandsUpward = true) {
+export function computeQuadrantFlip(winYPhys, monitor, settings, expandsUpward = true, canvasHeight = CANVAS_HEIGHT) {
   if (!Number.isFinite(winYPhys)) return { expandsUpward, deltaY: 0 };
   const scale = safeScale(monitor);
   const work = monitor.workArea || monitor.full;
   const workMidY = work.y + work.height / 2;
-  const rect = mascotRectInCanvas(settings, expandsUpward);
+  const rect = mascotRectInCanvas(settings, expandsUpward, canvasHeight);
   const mascotCenterY = winYPhys + (rect.top + rect.height / 2) * scale;
   const threshold = expandsUpward ? workMidY - 40 * scale : workMidY + 20 * scale;
   const shouldExpandUp = mascotCenterY > threshold;
@@ -87,7 +91,7 @@ export function computeQuadrantFlip(winYPhys, monitor, settings, expandsUpward =
   if (shouldExpandUp === expandsUpward) {
     return { expandsUpward, deltaY: 0 };
   }
-  const newRect = mascotRectInCanvas(settings, shouldExpandUp);
+  const newRect = mascotRectInCanvas(settings, shouldExpandUp, canvasHeight);
   return {
     expandsUpward: shouldExpandUp,
     deltaY: (rect.top - newRect.top) * scale,

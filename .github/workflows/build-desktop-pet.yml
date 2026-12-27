@@ -146,10 +146,12 @@ jobs:
           fi
 
       - name: Run Rust unit tests
-        run: cargo test --target ${{ matrix.target }} --manifest-path desktop/src-tauri/Cargo.toml
+        working-directory: desktop/src-tauri
+        run: cargo test --target ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} --manifest-path desktop/src-tauri/Cargo.toml
+        working-directory: desktop/src-tauri
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Stage and verify release artifact (size + PE COFF Machine header)
         shell: bash

@@ -1,7 +1,7 @@
 use crate::models::{
-    atomic_write_private_file, now_epoch_secs, unique_suffix, ApprovalSource, BridgeStatePayload,
-    DshBridgeSnapshot, EscalationPayload, PendingApprovalRequest, PetSettings, QuickChatResult,
-    RuntimeConfig, SessionActivity, SessionStatus,
+    append_desktop_log, atomic_write_private_file, now_epoch_secs, unique_suffix, ApprovalSource,
+    BridgeStatePayload, DshBridgeSnapshot, EscalationPayload, PendingApprovalRequest, PetSettings,
+    QuickChatResult, RuntimeConfig, SessionActivity, SessionStatus,
 };
 use crate::platform;
 use std::collections::{HashMap, HashSet};
@@ -979,15 +979,36 @@ impl BridgeService {
             .name("whale-push-server".to_string())
             .spawn(move || {
                 let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                let listener = match TcpListener::bind(addr) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!(
-                            "[DshBridge] Push receiver bind 127.0.0.1:{} failed: {}",
-                            port, e
-                        );
+                let mut listener_opt = None;
+                let mut last_err = None;
+                for attempt in 0..10u8 {
+                    if svc.shutdown.load(Ordering::SeqCst) {
                         return;
                     }
+                    match TcpListener::bind(addr) {
+                        Ok(l) => {
+                            listener_opt = Some(l);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if attempt < 9 {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    }
+                }
+                let Some(listener) = listener_opt else {
+                    let err_msg = last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown bind error".to_string());
+                    let msg = format!(
+                        "Push receiver bind 127.0.0.1:{} failed after 10 attempts: {}",
+                        port, err_msg
+                    );
+                    eprintln!("[DshBridge] {}", msg);
+                    append_desktop_log(&msg);
+                    return;
                 };
                 let active_conns = Arc::new(AtomicUsize::new(0));
                 for incoming in listener.incoming() {

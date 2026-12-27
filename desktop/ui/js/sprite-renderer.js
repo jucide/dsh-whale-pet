@@ -416,6 +416,12 @@ export class SpriteSheetCache {
     });
   }
 
+  invalidateCanvas(canvas) {
+    if (canvas) {
+      this._lastCanvasState.delete(canvas);
+    }
+  }
+
   drawCellToCanvas(canvas, cellDrawable) {
     if (!canvas || !cellDrawable) return;
     const dpr =

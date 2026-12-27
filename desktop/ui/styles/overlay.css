@@ -51,8 +51,10 @@ body {
   overflow: hidden;
   margin: 0;
   padding: 0;
-  width: 400px;
-  height: 580px;
+  width: 100%;
+  height: 100%;
+  max-width: 400px;
+  max-height: 580px;
   user-select: none;
   -webkit-user-select: none;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
@@ -65,8 +67,10 @@ body {
 }
 
 #overlay-root {
-  width: 400px;
-  height: 580px;
+  width: min(400px, 100vw);
+  height: min(580px, 100vh);
+  max-width: 400px;
+  max-height: 580px;
   padding: 16px 14px;
   display: flex;
   flex-direction: column;
@@ -149,6 +153,7 @@ body {
 
 .surface-card {
   width: 344px;
+  max-width: 100%;
   animation: card-enter-up 0.22s cubic-bezier(0.22, 1, 0.36, 1);
   transform-origin: center bottom;
 }

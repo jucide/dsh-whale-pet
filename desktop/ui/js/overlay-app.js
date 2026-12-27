@@ -33,15 +33,23 @@ import {
 import { warmUpAudioOnGesture, playStatusSound, playPopSound } from './sound-synth.js';
 import { spriteCache } from './sprite-renderer.js';
 
-const tauriGlobal = typeof window !== 'undefined' ? window.__TAURI__ || null : null;
-const invoke = (cmd, args = {}) =>
-  tauriGlobal && tauriGlobal.core && typeof tauriGlobal.core.invoke === 'function'
-    ? tauriGlobal.core.invoke(cmd, args)
+function getTauriGlobal() {
+  return typeof window !== 'undefined' ? window.__TAURI__ || null : null;
+}
+
+const invoke = (cmd, args = {}) => {
+  const tauri = getTauriGlobal();
+  return tauri && tauri.core && typeof tauri.core.invoke === 'function'
+    ? tauri.core.invoke(cmd, args)
     : Promise.resolve(null);
-const listen = (event, handler) =>
-  tauriGlobal && tauriGlobal.event && typeof tauriGlobal.event.listen === 'function'
-    ? tauriGlobal.event.listen(event, handler)
+};
+
+const listen = (event, handler) => {
+  const tauri = getTauriGlobal();
+  return tauri && tauri.event && typeof tauri.event.listen === 'function'
+    ? tauri.event.listen(event, handler)
     : Promise.resolve(() => {});
+};
 
 spriteCache.setInvoke(invoke);
 
@@ -182,6 +190,9 @@ const state = {
   },
   shortcutLabel: 'Alt+Shift+Space',
   isVisible: true,
+  revealPaintPending: false,
+  revealPaintTimer: null,
+  revealRepaintTimer: null,
   powerPaused: false,
   lowPowerMode: false,
   monitorsInfo: null,
@@ -283,7 +294,92 @@ function currentDpr() {
 }
 
 function isPowerPaused() {
-  return Boolean((typeof document !== 'undefined' && document.hidden) || state.powerPaused);
+  if (state.powerPaused) return true;
+  if (typeof document !== 'undefined' && document.hidden) {
+    return !state.revealPaintPending;
+  }
+  return false;
+}
+
+function clearRevealPaintGrace() {
+  state.revealPaintPending = false;
+  if (state.revealPaintTimer !== null) {
+    clearTimeout(state.revealPaintTimer);
+    state.revealPaintTimer = null;
+  }
+  if (state.revealRepaintTimer !== null) {
+    clearTimeout(state.revealRepaintTimer);
+    state.revealRepaintTimer = null;
+  }
+}
+
+function armRevealPaintGrace(durationMs = 1500) {
+  state.revealPaintPending = true;
+  if (state.revealPaintTimer !== null) {
+    clearTimeout(state.revealPaintTimer);
+  }
+  state.revealPaintTimer = setTimeout(() => {
+    state.revealPaintTimer = null;
+    state.revealPaintPending = false;
+    if (isPowerPaused()) {
+      stopFrameTimer();
+      el.petCanvasWrap.classList.remove('floating');
+      syncRelativeTimeTimer();
+    }
+  }, durationMs);
+}
+
+function effectiveCanvasHeight() {
+  if (typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0) {
+    return Math.min(CANVAS_HEIGHT, window.innerHeight);
+  }
+  return CANVAS_HEIGHT;
+}
+
+function redrawCurrentSpriteFrameNow() {
+  if (!state.isVisible || state.settings.pureMiniMode || isPowerPaused()) return;
+  spriteCache.invalidateCanvas(el.spriteCanvas);
+  state.lastDrawnSpriteKey = '';
+  const pet = currentPet();
+  const eff = effectiveAnimationState();
+  if (state.currentGazeCell && eff === 'idle' && state.directionalHeading === null) {
+    const token = ++state.renderToken;
+    drawSpriteFrame(pet, state.currentGazeCell.row, state.currentGazeCell.col, token);
+    return;
+  }
+  if ((state.settings.stashedEdge || state.lowPowerMode) && state.directionalHeading === null && eff === 'idle') {
+    const token = ++state.renderToken;
+    drawSpriteFrame(pet, 0, 0, token);
+    return;
+  }
+  if (state.frameSeq.length > 0 && state.frameTimer !== null) {
+    const spec = state.frameSeq[state.frameIndex % state.frameSeq.length];
+    const token = ++state.renderToken;
+    drawSpriteFrame(pet, spec.row, spec.col, token);
+    return;
+  }
+  refreshAnimationLoop(true);
+}
+
+function finalizeRevealPaintAndRects() {
+  if (!state.isVisible) return;
+  armRevealPaintGrace();
+  state.lastRectPayloadKey = '';
+  spriteCache.invalidateCanvas(el.spriteCanvas);
+  state.lastDrawnSpriteKey = '';
+  renderAll();
+  refreshAnimationLoop(true);
+  reportInteractiveRectsNow(true);
+  if (state.revealRepaintTimer !== null) {
+    clearTimeout(state.revealRepaintTimer);
+  }
+  state.revealRepaintTimer = setTimeout(() => {
+    state.revealRepaintTimer = null;
+    if (!state.isVisible) return;
+    renderAll();
+    redrawCurrentSpriteFrameNow();
+    reportInteractiveRectsNow(true);
+  }, 120);
 }
 
 function activeMonitor() {
@@ -294,7 +390,7 @@ function activeMonitor() {
       : Number.isFinite(state.monitorsInfo.scaleFactor) && state.monitorsInfo.scaleFactor > 0
         ? state.monitorsInfo.scaleFactor
         : 1;
-  const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
+  const anchor = mascotRectInCanvas(state.settings, state.expandsUpward, effectiveCanvasHeight());
   const center = {
     x: state.winPosPhys.x + (anchor.left + anchor.width / 2) * scale,
     y: state.winPosPhys.y + (anchor.top + anchor.height / 2) * scale,
@@ -358,7 +454,13 @@ async function refreshMonitorsInfo() {
 function updateQuadrantLayout() {
   const mon = activeMonitor();
   if (!mon) return 0;
-  const flip = computeQuadrantFlip(state.winPosPhys.y, mon, state.settings, state.expandsUpward);
+  const flip = computeQuadrantFlip(
+    state.winPosPhys.y,
+    mon,
+    state.settings,
+    state.expandsUpward,
+    effectiveCanvasHeight(),
+  );
   if (flip.expandsUpward !== state.expandsUpward) {
     state.expandsUpward = flip.expandsUpward;
     state.winPosPhys.y += flip.deltaY;
@@ -382,7 +484,13 @@ function clampToCurrentMonitor() {
   const mon = activeMonitor();
   if (!mon) return;
   updateQuadrantLayout();
-  const clamped = clampOriginPhysical(state.winPosPhys, mon, state.settings, state.expandsUpward);
+  const clamped = clampOriginPhysical(
+    state.winPosPhys,
+    mon,
+    state.settings,
+    state.expandsUpward,
+    effectiveCanvasHeight(),
+  );
   const rx = Math.round(clamped.x);
   const ry = Math.round(clamped.y);
   const prevX = Math.round(state.winPosPhys.x);
@@ -512,7 +620,7 @@ function evaluateGazeAt(screenX, screenY, winX, winY, scale) {
     Number.isFinite(scale) &&
     scale > 0
   ) {
-    const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
+    const anchor = mascotRectInCanvas(state.settings, state.expandsUpward, effectiveCanvasHeight());
     const centerPhys = {
       x: winX + (anchor.left + anchor.width / 2) * scale,
       y: winY + (anchor.top + anchor.height / 2) * scale,
@@ -1862,6 +1970,7 @@ async function cancelDragPointer(ev) {
 }
 
 function cleanupOnHide() {
+  clearRevealPaintGrace();
   cancelMotionAnimations();
   if (state.rectReportRafId !== null) {
     cancelAnimationFrame(state.rectReportRafId);
@@ -2110,34 +2219,38 @@ function collectInteractiveRects() {
   return rects;
 }
 
+function reportInteractiveRectsNow(force = false) {
+  if (!state.isVisible || state.isDragging) return;
+  const anchor = mascotRectInCanvas(state.settings, state.expandsUpward, effectiveCanvasHeight());
+  const isStashed = Boolean(state.settings.stashedEdge) && !state.settings.pureMiniMode;
+  const payload = {
+    rects: collectInteractiveRects(),
+    needsOutsideClick:
+      (state.isContextMenuOpen || state.isQuickChatOpen) &&
+      !state.isPickingFiles &&
+      !state.isCapturingAppshot,
+    isStashed,
+    gazeEnabled:
+      state.settings.gazeTrackingEnabled &&
+      !state.settings.pureMiniMode &&
+      !isStashed &&
+      !state.lowPowerMode,
+    autoHidePill: state.settings.autoHidePillWhenFar && !state.settings.pureMiniMode && !isStashed,
+    mascotCenterLocal: [anchor.left + anchor.width / 2, anchor.top + anchor.height / 2],
+    mascotWidthPx: state.settings.mascotWidthPx,
+  };
+  const key = JSON.stringify(payload);
+  if (!force && key === state.lastRectPayloadKey) return;
+  state.lastRectPayloadKey = key;
+  invoke('update_interactive_rects', payload).catch(() => {});
+}
+
 function scheduleInteractiveRectsReport() {
   if (!state.isVisible || state.isDragging) return;
   if (state.rectReportRafId !== null) return;
   state.rectReportRafId = requestAnimationFrame(() => {
     state.rectReportRafId = null;
-    if (!state.isVisible || state.isDragging) return;
-    const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
-    const isStashed = Boolean(state.settings.stashedEdge) && !state.settings.pureMiniMode;
-    const payload = {
-      rects: collectInteractiveRects(),
-      needsOutsideClick:
-        (state.isContextMenuOpen || state.isQuickChatOpen) &&
-        !state.isPickingFiles &&
-        !state.isCapturingAppshot,
-      isStashed,
-      gazeEnabled:
-        state.settings.gazeTrackingEnabled &&
-        !state.settings.pureMiniMode &&
-        !isStashed &&
-        !state.lowPowerMode,
-      autoHidePill: state.settings.autoHidePillWhenFar && !state.settings.pureMiniMode && !isStashed,
-      mascotCenterLocal: [anchor.left + anchor.width / 2, anchor.top + anchor.height / 2],
-      mascotWidthPx: state.settings.mascotWidthPx,
-    };
-    const key = JSON.stringify(payload);
-    if (key === state.lastRectPayloadKey) return;
-    state.lastRectPayloadKey = key;
-    invoke('update_interactive_rects', payload).catch(() => {});
+    reportInteractiveRectsNow(false);
   });
 }
 
@@ -2189,9 +2302,12 @@ function applyBridgeState(snapshot, { isBootstrap = false } = {}) {
       if (state.settings.stashedEdge) unstashFromEdge();
       if (!state.isVisible) {
         state.isVisible = true;
+        armRevealPaintGrace();
         state.lastRectPayloadKey = '';
         state.lastDrawnSpriteKey = '';
-        invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
+        invoke('set_overlay_visible', { visible: true, persistHiddenMode: false })
+          .then(() => finalizeRevealPaintAndRects())
+          .catch(() => {});
       }
       playStatusSound('waiting', state.settings.soundEffectsEnabled);
       if (!state.isQuickChatOpen) {
@@ -2207,9 +2323,12 @@ function applyBridgeState(snapshot, { isBootstrap = false } = {}) {
       }
       if (state.settings.visibilityMode === 'on-demand' && !state.isVisible) {
         state.isVisible = true;
+        armRevealPaintGrace();
         state.lastRectPayloadKey = '';
         state.lastDrawnSpriteKey = '';
-        invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
+        invoke('set_overlay_visible', { visible: true, persistHiddenMode: false })
+          .then(() => finalizeRevealPaintAndRects())
+          .catch(() => {});
       }
       if (state.isVisible) {
         if (!(newApprovalArrived && st === 'waiting')) {
@@ -2283,6 +2402,13 @@ function bindDomEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
+    if (typeof document !== 'undefined' && !document.hidden) {
+      state.revealPaintPending = false;
+      if (state.revealPaintTimer !== null) {
+        clearTimeout(state.revealPaintTimer);
+        state.revealPaintTimer = null;
+      }
+    }
     if (isPowerPaused()) {
       stopFrameTimer();
       el.petCanvasWrap.classList.remove('floating');
@@ -2480,439 +2606,537 @@ function reconcilePetCache(prevPets, nextPets) {
 }
 
 async function bindTauriEvents() {
-  await listen('whale://bridge-state', (event) => {
-    applyBridgeState(event.payload);
-  });
+  try {
+    await listen('whale://bridge-state', (event) => {
+      applyBridgeState(event.payload);
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
 
-  await listen('whale://settings-updated', (event) => {
-    const prev = state.settings;
-    const incoming = normalizeSettings(event.payload);
-    if (state.unstashRafId !== null || (state.isDragging && state.dragDidMove)) {
-      incoming.stashedEdge = null;
-    }
-    state.settings = incoming;
-
-    if (prev.selectedPetId !== state.settings.selectedPetId) {
-      state.currentGazeCell = null;
-      state.lastDrawnSpriteKey = '';
-    }
-    if (state.settings.pureMiniMode) {
-      state.isHoveringPet = false;
-      state.currentGazeCell = null;
-      if (state.settings.stashedEdge) {
-        state.settings.stashedEdge = null;
+  try {
+    await listen('whale://settings-updated', (event) => {
+      const prev = state.settings;
+      const incoming = normalizeSettings(event.payload);
+      if (state.unstashRafId !== null || (state.isDragging && state.dragDidMove)) {
+        incoming.stashedEdge = null;
       }
-    }
-    if (!state.settings.gazeTrackingEnabled || state.settings.stashedEdge) {
-      state.currentGazeCell = null;
-    }
-    if (!state.settings.autoHidePillWhenFar) {
-      state.isPointerNearPet = false;
-    }
+      state.settings = incoming;
 
-    const prevStashedEdge = prev.stashedEdge;
-    const shouldUnstashBecauseDisabled =
-      !state.settings.edgeStashEnabled &&
-      !state.settings.pureMiniMode &&
-      Boolean(state.settings.stashedEdge || prevStashedEdge);
-
-    if (shouldUnstashBecauseDisabled) {
-      state.settings.stashedEdge = state.settings.stashedEdge || prevStashedEdge;
-      unstashFromEdge();
-    } else if (
-      prev.mascotWidthPx !== state.settings.mascotWidthPx ||
-      prev.pureMiniMode !== state.settings.pureMiniMode
-    ) {
-      if (state.settings.stashedEdge && !state.settings.pureMiniMode) {
-        const mon = activeMonitor();
-        if (mon && state.capabilities.absolutePosition) {
-          const pos = stashedOriginPhysical(
-            state.winPosPhys,
-            state.settings.stashedEdge,
-            mon,
-            state.settings,
-            state.expandsUpward,
-          );
-          const rx = Math.round(pos.x);
-          const ry = Math.round(pos.y);
-          if (rx !== Math.round(state.winPosPhys.x) || ry !== Math.round(state.winPosPhys.y)) {
-            applyWindowPosition(rx, ry);
-          }
-        }
-      } else {
-        clampToCurrentMonitor();
+      if (prev.selectedPetId !== state.settings.selectedPetId) {
+        state.currentGazeCell = null;
+        state.lastDrawnSpriteKey = '';
       }
-    } else if (
-      prevStashedEdge &&
-      !state.settings.stashedEdge &&
-      state.unstashRafId === null &&
-      !state.isDragging
-    ) {
-      clampToCurrentMonitor();
-    }
-
-    let becameVisible = false;
-    if (state.settings.visibilityMode === 'hidden' && state.isVisible) {
-      state.isVisible = false;
-      cleanupOnHide();
-    } else if (state.settings.visibilityMode === 'always' && !state.isVisible) {
-      state.isVisible = true;
-      becameVisible = true;
-      state.lastRectPayloadKey = '';
-      state.lastDrawnSpriteKey = '';
-      if (prev.visibilityMode === 'hidden' || prev.visibilityMode === 'on-demand') {
-        state.lastWokenFromHiddenAt = performance.now();
-      }
-    }
-
-    if (
-      !prev.gazeTrackingEnabled &&
-      state.settings.gazeTrackingEnabled &&
-      !state.settings.pureMiniMode &&
-      !state.settings.stashedEdge
-    ) {
-      reevaluateGazeFromLastCursor();
-    }
-
-    renderAll();
-    refreshAnimationLoop(
-      prev.selectedPetId !== state.settings.selectedPetId ||
-        prev.mascotWidthPx !== state.settings.mascotWidthPx ||
-        prev.pureMiniMode !== state.settings.pureMiniMode ||
-        becameVisible,
-    );
-    scheduleInteractiveRectsReport();
-  });
-
-  await listen('whale://pets-updated', (event) => {
-    if (Array.isArray(event.payload) && event.payload.length > 0) {
-      reconcilePetCache(state.pets, event.payload);
-      state.pets = event.payload;
-      state.lastDrawnSpriteKey = '';
-      refreshAnimationLoop(true);
-    }
-  });
-
-  await listen('whale://cursor-tick', (event) => {
-    const p = event.payload;
-    if (!p || !state.isVisible) return;
-
-    const scale = Number.isFinite(p.scaleFactor) && p.scaleFactor > 0 ? p.scaleFactor : 1;
-    if (Number.isFinite(p.scaleFactor) && p.scaleFactor > 0) {
-      state.currentScaleFactor = p.scaleFactor;
-    }
-    if (Number.isFinite(p.screenX) && Number.isFinite(p.screenY)) {
-      state.lastCursorPhys = { x: p.screenX, y: p.screenY };
-    }
-    if (
-      Number.isFinite(p.winX) &&
-      Number.isFinite(p.winY) &&
-      !state.isDragging &&
-      state.throwRafId === null &&
-      state.unstashRafId === null
-    ) {
-      state.winPosPhys = { x: p.winX, y: p.winY };
-    }
-
-    if (state.isHoveringPet) {
-      const localX = Number.isFinite(p.localX)
-        ? p.localX
-        : Number.isFinite(p.screenX) && Number.isFinite(p.winX)
-          ? (p.screenX - p.winX) / scale
-          : NaN;
-      const localY = Number.isFinite(p.localY)
-        ? p.localY
-        : Number.isFinite(p.screenY) && Number.isFinite(p.winY)
-          ? (p.screenY - p.winY) / scale
-          : NaN;
-      const r = el.petMascot.getBoundingClientRect();
-      const outsideMascot =
-        Number.isFinite(localX) &&
-        Number.isFinite(localY) &&
-        (localX < r.left - 4 || localX > r.right + 4 || localY < r.top - 4 || localY > r.bottom + 4);
-      if (!p.insideInteractive || outsideMascot) {
+      if (state.settings.pureMiniMode) {
         state.isHoveringPet = false;
-        refreshAnimationLoop(false);
-      }
-    }
-
-    if (Boolean(p.nearPet) !== state.isPointerNearPet) {
-      state.isPointerNearPet = Boolean(p.nearPet);
-      if (state.settings.autoHidePillWhenFar) renderPetAndPill();
-    }
-
-    const nextGaze = evaluateGazeAt(p.screenX, p.screenY, p.winX, p.winY, scale);
-    const prevGaze = state.currentGazeCell;
-    const changed =
-      (prevGaze === null) !== (nextGaze === null) ||
-      (prevGaze && nextGaze && (prevGaze.row !== nextGaze.row || prevGaze.col !== nextGaze.col));
-    if (changed) {
-      state.currentGazeCell = nextGaze;
-      refreshAnimationLoop(false);
-    }
-  });
-
-  await listen('whale://outside-click', () => {
-    if (
-      state.isPickingFiles ||
-      state.isCapturingAppshot ||
-      performance.now() < state.suppressOutsideClickUntil
-    ) {
-      return;
-    }
-    let changed = false;
-    if (state.isContextMenuOpen) {
-      state.isContextMenuOpen = false;
-      changed = true;
-    }
-    if (state.isQuickChatOpen) {
-      closeQuickChat();
-      return;
-    }
-    if (changed) {
-      renderAll();
-      scheduleInteractiveRectsReport();
-    }
-  });
-
-  await listen('whale://hotkey', () => {
-    const wasHiddenBeforeHotkey = !state.isVisible;
-    const justWokeFromHidden =
-      state.lastWokenFromHiddenAt > 0 && performance.now() - state.lastWokenFromHiddenAt <= 150;
-    if (wasHiddenBeforeHotkey || justWokeFromHidden) {
-      state.lastWokenFromHiddenAt = 0;
-      if (wasHiddenBeforeHotkey) {
-        state.isVisible = true;
-        state.lastRectPayloadKey = '';
-        state.lastDrawnSpriteKey = '';
-        invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
-      }
-      triggerTransientAnimation('waving', 1300);
-      openQuickChat();
-      return;
-    }
-    if (state.settings.stashedEdge) {
-      unstashFromEdge();
-      openQuickChat();
-      return;
-    }
-    if (state.isQuickChatOpen) {
-      closeQuickChat();
-      if (state.settings.visibilityMode === 'on-demand') {
-        state.isVisible = false;
-        cleanupOnHide();
-        renderAll();
-        invoke('set_overlay_visible', { visible: false, persistHiddenMode: false }).catch(() => {});
-      }
-    } else {
-      openQuickChat();
-    }
-  });
-
-  await listen('whale://tray-action', (event) => {
-    const p = event.payload || {};
-    if (p.action === 'set-visible' || typeof p.visible === 'boolean') {
-      if (typeof p.visible !== 'boolean') return;
-      const wasVisible = state.isVisible;
-      state.isVisible = Boolean(p.visible);
-      if (!state.isVisible) {
-        cleanupOnHide();
-      } else {
-        state.lastRectPayloadKey = '';
-        state.lastDrawnSpriteKey = '';
-      }
-      renderAll();
-      if (state.isVisible) {
-        const justWokeFromHidden =
-          state.lastWokenFromHiddenAt > 0 && performance.now() - state.lastWokenFromHiddenAt <= 150;
-        if (justWokeFromHidden) state.lastWokenFromHiddenAt = 0;
-        if (!wasVisible || justWokeFromHidden) triggerTransientAnimation('waving', 1300);
-        scheduleInteractiveRectsReport();
-      }
-      return;
-    }
-    switch (p.action) {
-      case 'quick-chat':
-        if (!state.isVisible) {
-          state.isVisible = true;
-          state.lastRectPayloadKey = '';
-          state.lastDrawnSpriteKey = '';
-          invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
+        state.currentGazeCell = null;
+        if (state.settings.stashedEdge) {
+          state.settings.stashedEdge = null;
         }
-        openQuickChat();
-        break;
-      case 'unstash':
-        if (!state.isVisible) {
-          state.isVisible = true;
-          state.lastRectPayloadKey = '';
-          state.lastDrawnSpriteKey = '';
-        }
+      }
+      if (!state.settings.gazeTrackingEnabled || state.settings.stashedEdge) {
+        state.currentGazeCell = null;
+      }
+      if (!state.settings.autoHidePillWhenFar) {
+        state.isPointerNearPet = false;
+      }
+
+      const prevStashedEdge = prev.stashedEdge;
+      const shouldUnstashBecauseDisabled =
+        !state.settings.edgeStashEnabled &&
+        !state.settings.pureMiniMode &&
+        Boolean(state.settings.stashedEdge || prevStashedEdge);
+
+      if (shouldUnstashBecauseDisabled) {
+        state.settings.stashedEdge = state.settings.stashedEdge || prevStashedEdge;
         unstashFromEdge();
-        renderAll();
-        scheduleInteractiveRectsReport();
-        break;
-      default:
-        break;
-    }
-  });
-
-  await listen('whale://file-drop', (event) => {
-    const p = event.payload || {};
-    if (p.phase === 'enter' || p.phase === 'over') {
-      if (!state.isFileDropTargeted) {
-        state.isFileDropTargeted = true;
-        renderPetAndPill();
-      }
-    } else if (p.phase === 'leave') {
-      if (state.isFileDropTargeted) {
-        state.isFileDropTargeted = false;
-        renderPetAndPill();
-      }
-    } else if (p.phase === 'drop') {
-      state.isFileDropTargeted = false;
-      renderPetAndPill();
-      if (Array.isArray(p.paths) && p.paths.length > 0) {
-        attachPaths(p.paths);
-      }
-    }
-  });
-
-  await listen('whale://transient-animation', (event) => {
-    const p = event.payload || {};
-    triggerTransientAnimation(p.state, p.durationMs);
-  });
-
-  await listen('whale://power-state', (event) => {
-    const p = event.payload || {};
-    const nextPaused = Boolean(p.paused);
-    const nextLpm = Boolean(p.lowPowerMode);
-    const changed = nextPaused !== state.powerPaused || nextLpm !== state.lowPowerMode;
-    state.powerPaused = nextPaused;
-    state.lowPowerMode = nextLpm;
-    if (!changed) return;
-
-    if (state.lowPowerMode) {
-      state.currentGazeCell = null;
-    }
-    if (isPowerPaused()) {
-      stopFrameTimer();
-      el.petCanvasWrap.classList.remove('floating');
-      syncRelativeTimeTimer();
-    } else {
-      if (state.isActivityStackOpen && state.isVisible) {
-        renderActivityStack();
-      }
-      syncRelativeTimeTimer();
-      if (!state.lowPowerMode) {
-        reevaluateGazeFromLastCursor();
-      }
-      refreshAnimationLoop(true);
-    }
-    scheduleInteractiveRectsReport();
-  });
-
-  await listen('whale://monitors-changed', (event) => {
-    const info = event.payload;
-    if (!info || !Array.isArray(info.monitors) || info.monitors.length === 0) return;
-    state.monitorsInfo = info;
-    if (Number.isFinite(info.scaleFactor) && info.scaleFactor > 0) {
-      state.currentScaleFactor = info.scaleFactor;
-    }
-    if (
-      Number.isFinite(info.winX) &&
-      Number.isFinite(info.winY) &&
-      !state.isDragging &&
-      state.throwRafId === null &&
-      state.unstashRafId === null
-    ) {
-      state.winPosPhys = { x: info.winX, y: info.winY };
-    }
-    state.lastDrawnSpriteKey = '';
-
-    if (!state.isDragging && state.throwRafId === null && state.unstashRafId === null) {
-      const mon = activeMonitor();
-      if (mon && state.capabilities.absolutePosition) {
-        updateQuadrantLayout();
+      } else if (
+        prev.mascotWidthPx !== state.settings.mascotWidthPx ||
+        prev.pureMiniMode !== state.settings.pureMiniMode
+      ) {
         if (state.settings.stashedEdge && !state.settings.pureMiniMode) {
-          const pos = stashedOriginPhysical(
-            state.winPosPhys,
-            state.settings.stashedEdge,
-            mon,
-            state.settings,
-            state.expandsUpward,
-          );
-          const rx = Math.round(pos.x);
-          const ry = Math.round(pos.y);
-          if (rx !== Math.round(state.winPosPhys.x) || ry !== Math.round(state.winPosPhys.y)) {
-            applyWindowPosition(rx, ry);
+          const mon = activeMonitor();
+          if (mon && state.capabilities.absolutePosition) {
+            const pos = stashedOriginPhysical(
+              state.winPosPhys,
+              state.settings.stashedEdge,
+              mon,
+              state.settings,
+              state.expandsUpward,
+            );
+            const rx = Math.round(pos.x);
+            const ry = Math.round(pos.y);
+            if (rx !== Math.round(state.winPosPhys.x) || ry !== Math.round(state.winPosPhys.y)) {
+              applyWindowPosition(rx, ry);
+            }
           }
         } else {
           clampToCurrentMonitor();
         }
+      } else if (
+        prevStashedEdge &&
+        !state.settings.stashedEdge &&
+        state.unstashRafId === null &&
+        !state.isDragging
+      ) {
+        clampToCurrentMonitor();
       }
-    }
 
-    if (state.isVisible && !state.settings.pureMiniMode) {
-      refreshAnimationLoop(true);
-    }
-    scheduleInteractiveRectsReport();
-  });
+      let becameVisible = false;
+      if (state.settings.visibilityMode === 'hidden' && state.isVisible) {
+        state.isVisible = false;
+        cleanupOnHide();
+      } else if (state.settings.visibilityMode === 'always' && !state.isVisible) {
+        state.isVisible = true;
+        becameVisible = true;
+        armRevealPaintGrace();
+        state.lastRectPayloadKey = '';
+        state.lastDrawnSpriteKey = '';
+        if (prev.visibilityMode === 'hidden' || prev.visibilityMode === 'on-demand') {
+          state.lastWokenFromHiddenAt = performance.now();
+        }
+      }
+
+      if (
+        !prev.gazeTrackingEnabled &&
+        state.settings.gazeTrackingEnabled &&
+        !state.settings.pureMiniMode &&
+        !state.settings.stashedEdge
+      ) {
+        reevaluateGazeFromLastCursor();
+      }
+
+      renderAll();
+      refreshAnimationLoop(
+        prev.selectedPetId !== state.settings.selectedPetId ||
+          prev.mascotWidthPx !== state.settings.mascotWidthPx ||
+          prev.pureMiniMode !== state.settings.pureMiniMode ||
+          becameVisible,
+      );
+      if (becameVisible) {
+        finalizeRevealPaintAndRects();
+      } else {
+        scheduleInteractiveRectsReport();
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://pets-updated', (event) => {
+      if (Array.isArray(event.payload) && event.payload.length > 0) {
+        reconcilePetCache(state.pets, event.payload);
+        state.pets = event.payload;
+        state.lastDrawnSpriteKey = '';
+        refreshAnimationLoop(true);
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://cursor-tick', (event) => {
+      const p = event.payload;
+      if (!p || !state.isVisible) return;
+
+      const scale = Number.isFinite(p.scaleFactor) && p.scaleFactor > 0 ? p.scaleFactor : 1;
+      if (Number.isFinite(p.scaleFactor) && p.scaleFactor > 0) {
+        state.currentScaleFactor = p.scaleFactor;
+      }
+      if (Number.isFinite(p.screenX) && Number.isFinite(p.screenY)) {
+        state.lastCursorPhys = { x: p.screenX, y: p.screenY };
+      }
+      if (
+        Number.isFinite(p.winX) &&
+        Number.isFinite(p.winY) &&
+        !state.isDragging &&
+        state.throwRafId === null &&
+        state.unstashRafId === null
+      ) {
+        state.winPosPhys = { x: p.winX, y: p.winY };
+      }
+
+      if (state.isHoveringPet) {
+        const localX = Number.isFinite(p.localX)
+          ? p.localX
+          : Number.isFinite(p.screenX) && Number.isFinite(p.winX)
+            ? (p.screenX - p.winX) / scale
+            : NaN;
+        const localY = Number.isFinite(p.localY)
+          ? p.localY
+          : Number.isFinite(p.screenY) && Number.isFinite(p.winY)
+            ? (p.screenY - p.winY) / scale
+            : NaN;
+        const r = el.petMascot.getBoundingClientRect();
+        const outsideMascot =
+          Number.isFinite(localX) &&
+          Number.isFinite(localY) &&
+          (localX < r.left - 4 || localX > r.right + 4 || localY < r.top - 4 || localY > r.bottom + 4);
+        if (!p.insideInteractive || outsideMascot) {
+          state.isHoveringPet = false;
+          refreshAnimationLoop(false);
+        }
+      }
+
+      if (Boolean(p.nearPet) !== state.isPointerNearPet) {
+        state.isPointerNearPet = Boolean(p.nearPet);
+        if (state.settings.autoHidePillWhenFar) renderPetAndPill();
+      }
+
+      const nextGaze = evaluateGazeAt(p.screenX, p.screenY, p.winX, p.winY, scale);
+      const prevGaze = state.currentGazeCell;
+      const changed =
+        (prevGaze === null) !== (nextGaze === null) ||
+        (prevGaze && nextGaze && (prevGaze.row !== nextGaze.row || prevGaze.col !== nextGaze.col));
+      if (changed) {
+        state.currentGazeCell = nextGaze;
+        refreshAnimationLoop(false);
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://outside-click', () => {
+      if (
+        state.isPickingFiles ||
+        state.isCapturingAppshot ||
+        performance.now() < state.suppressOutsideClickUntil
+      ) {
+        return;
+      }
+      let changed = false;
+      if (state.isContextMenuOpen) {
+        state.isContextMenuOpen = false;
+        changed = true;
+      }
+      if (state.isQuickChatOpen) {
+        closeQuickChat();
+        return;
+      }
+      if (changed) {
+        renderAll();
+        scheduleInteractiveRectsReport();
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://hotkey', () => {
+      const wasHiddenBeforeHotkey = !state.isVisible;
+      const justWokeFromHidden =
+        state.lastWokenFromHiddenAt > 0 && performance.now() - state.lastWokenFromHiddenAt <= 150;
+      if (wasHiddenBeforeHotkey || justWokeFromHidden) {
+        state.lastWokenFromHiddenAt = 0;
+        if (wasHiddenBeforeHotkey) {
+          state.isVisible = true;
+          armRevealPaintGrace();
+          state.lastRectPayloadKey = '';
+          state.lastDrawnSpriteKey = '';
+          invoke('set_overlay_visible', { visible: true, persistHiddenMode: false })
+            .then(() => finalizeRevealPaintAndRects())
+            .catch(() => {});
+        }
+        triggerTransientAnimation('waving', 1300);
+        openQuickChat();
+        return;
+      }
+      if (state.settings.stashedEdge) {
+        unstashFromEdge();
+        openQuickChat();
+        return;
+      }
+      if (state.isQuickChatOpen) {
+        closeQuickChat();
+        if (state.settings.visibilityMode === 'on-demand') {
+          state.isVisible = false;
+          cleanupOnHide();
+          renderAll();
+          invoke('set_overlay_visible', { visible: false, persistHiddenMode: false }).catch(() => {});
+        }
+      } else {
+        openQuickChat();
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://tray-action', (event) => {
+      const p = event.payload || {};
+      if (p.action === 'set-visible' || typeof p.visible === 'boolean') {
+        if (typeof p.visible !== 'boolean') return;
+        const wasVisible = state.isVisible;
+        state.isVisible = Boolean(p.visible);
+        if (!state.isVisible) {
+          cleanupOnHide();
+        } else {
+          armRevealPaintGrace();
+          state.lastRectPayloadKey = '';
+          state.lastDrawnSpriteKey = '';
+        }
+        renderAll();
+        if (state.isVisible) {
+          const justWokeFromHidden =
+            state.lastWokenFromHiddenAt > 0 && performance.now() - state.lastWokenFromHiddenAt <= 150;
+          if (justWokeFromHidden) state.lastWokenFromHiddenAt = 0;
+          finalizeRevealPaintAndRects();
+          if (!wasVisible || justWokeFromHidden) triggerTransientAnimation('waving', 1300);
+        }
+        return;
+      }
+      switch (p.action) {
+        case 'quick-chat':
+          if (!state.isVisible) {
+            state.isVisible = true;
+            armRevealPaintGrace();
+            state.lastRectPayloadKey = '';
+            state.lastDrawnSpriteKey = '';
+            invoke('set_overlay_visible', { visible: true, persistHiddenMode: false })
+              .then(() => finalizeRevealPaintAndRects())
+              .catch(() => {});
+          }
+          openQuickChat();
+          break;
+        case 'unstash':
+          if (!state.isVisible) {
+            state.isVisible = true;
+            armRevealPaintGrace();
+            state.lastRectPayloadKey = '';
+            state.lastDrawnSpriteKey = '';
+          }
+          unstashFromEdge();
+          renderAll();
+          scheduleInteractiveRectsReport();
+          break;
+        default:
+          break;
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://file-drop', (event) => {
+      const p = event.payload || {};
+      if (p.phase === 'enter' || p.phase === 'over') {
+        if (!state.isFileDropTargeted) {
+          state.isFileDropTargeted = true;
+          renderPetAndPill();
+        }
+      } else if (p.phase === 'leave') {
+        if (state.isFileDropTargeted) {
+          state.isFileDropTargeted = false;
+          renderPetAndPill();
+        }
+      } else if (p.phase === 'drop') {
+        state.isFileDropTargeted = false;
+        renderPetAndPill();
+        if (Array.isArray(p.paths) && p.paths.length > 0) {
+          attachPaths(p.paths);
+        }
+      }
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://transient-animation', (event) => {
+      const p = event.payload || {};
+      triggerTransientAnimation(p.state, p.durationMs);
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://power-state', (event) => {
+      const p = event.payload || {};
+      const nextPaused = Boolean(p.paused);
+      const nextLpm = Boolean(p.lowPowerMode);
+      const changed = nextPaused !== state.powerPaused || nextLpm !== state.lowPowerMode;
+      state.powerPaused = nextPaused;
+      state.lowPowerMode = nextLpm;
+      if (!changed) return;
+
+      if (state.lowPowerMode) {
+        state.currentGazeCell = null;
+      }
+      if (isPowerPaused()) {
+        stopFrameTimer();
+        el.petCanvasWrap.classList.remove('floating');
+        syncRelativeTimeTimer();
+      } else {
+        if (state.isActivityStackOpen && state.isVisible) {
+          renderActivityStack();
+        }
+        syncRelativeTimeTimer();
+        if (!state.lowPowerMode) {
+          reevaluateGazeFromLastCursor();
+        }
+        refreshAnimationLoop(true);
+      }
+      scheduleInteractiveRectsReport();
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
+
+  try {
+    await listen('whale://monitors-changed', (event) => {
+      const info = event.payload;
+      if (!info || !Array.isArray(info.monitors) || info.monitors.length === 0) return;
+      state.monitorsInfo = info;
+      if (Number.isFinite(info.scaleFactor) && info.scaleFactor > 0) {
+        state.currentScaleFactor = info.scaleFactor;
+      }
+      if (
+        Number.isFinite(info.winX) &&
+        Number.isFinite(info.winY) &&
+        !state.isDragging &&
+        state.throwRafId === null &&
+        state.unstashRafId === null
+      ) {
+        state.winPosPhys = { x: info.winX, y: info.winY };
+      }
+      state.lastDrawnSpriteKey = '';
+
+      if (!state.isDragging && state.throwRafId === null && state.unstashRafId === null) {
+        const mon = activeMonitor();
+        if (mon && state.capabilities.absolutePosition) {
+          updateQuadrantLayout();
+          if (state.settings.stashedEdge && !state.settings.pureMiniMode) {
+            const pos = stashedOriginPhysical(
+              state.winPosPhys,
+              state.settings.stashedEdge,
+              mon,
+              state.settings,
+              state.expandsUpward,
+            );
+            const rx = Math.round(pos.x);
+            const ry = Math.round(pos.y);
+            if (rx !== Math.round(state.winPosPhys.x) || ry !== Math.round(state.winPosPhys.y)) {
+              applyWindowPosition(rx, ry);
+            }
+          } else {
+            clampToCurrentMonitor();
+          }
+        }
+      }
+
+      if (state.isVisible && !state.settings.pureMiniMode) {
+        refreshAnimationLoop(true);
+      }
+      scheduleInteractiveRectsReport();
+    });
+  } catch {
+    // Continue registering remaining events if one listener fails.
+  }
 }
 
 async function bootstrap() {
-  warmUpAudioOnGesture();
-  bindDomEvents();
-  watchDevicePixelRatio();
-  await bindTauriEvents();
+  let revealHandled = false;
 
-  const data = await invoke('get_bootstrap_state').catch(() => null);
-  if (data) {
-    if (data.settings) state.settings = normalizeSettings(data.settings);
-    if (Array.isArray(data.pets) && data.pets.length > 0) state.pets = data.pets;
-    if (data.capabilities) state.capabilities = { ...state.capabilities, ...data.capabilities };
-    if (data.shortcutLabel) state.shortcutLabel = data.shortcutLabel;
-    if (typeof data.isVisible === 'boolean') state.isVisible = data.isVisible;
-    if (data.monitors && Array.isArray(data.monitors.monitors) && data.monitors.monitors.length > 0) {
-      state.monitorsInfo = data.monitors;
-      if (Number.isFinite(data.monitors.scaleFactor) && data.monitors.scaleFactor > 0) {
-        state.currentScaleFactor = data.monitors.scaleFactor;
+  try {
+    try {
+      warmUpAudioOnGesture();
+    } catch {
+      // Non-fatal audio warmup failure.
+    }
+    try {
+      bindDomEvents();
+    } catch {
+      // Continue bootstrap even if an optional DOM listener fails.
+    }
+    try {
+      watchDevicePixelRatio();
+    } catch {
+      // DPR media query watcher is optional.
+    }
+
+    await bindTauriEvents();
+
+    const data = await invoke('get_bootstrap_state').catch(() => null);
+    if (data) {
+      if (data.settings) state.settings = normalizeSettings(data.settings);
+      if (Array.isArray(data.pets) && data.pets.length > 0) state.pets = data.pets;
+      if (data.capabilities) state.capabilities = { ...state.capabilities, ...data.capabilities };
+      if (data.shortcutLabel) state.shortcutLabel = data.shortcutLabel;
+      if (typeof data.isVisible === 'boolean') state.isVisible = data.isVisible;
+      if (data.monitors && Array.isArray(data.monitors.monitors) && data.monitors.monitors.length > 0) {
+        state.monitorsInfo = data.monitors;
+        if (Number.isFinite(data.monitors.scaleFactor) && data.monitors.scaleFactor > 0) {
+          state.currentScaleFactor = data.monitors.scaleFactor;
+        }
+        if (Number.isFinite(data.monitors.winX) && Number.isFinite(data.monitors.winY)) {
+          state.winPosPhys = { x: data.monitors.winX, y: data.monitors.winY };
+        }
       }
-      if (Number.isFinite(data.monitors.winX) && Number.isFinite(data.monitors.winY)) {
-        state.winPosPhys = { x: data.monitors.winX, y: data.monitors.winY };
+      if (data.snapshot) applyBridgeState(data.snapshot, { isBootstrap: true });
+    }
+
+    renderAll();
+    await restoreInitialPlacement().catch(() => {});
+
+    const welcomeJustShown = Boolean(data && data.welcomeJustShown);
+    const shouldReveal =
+      state.settings.visibilityMode === 'always' ||
+      welcomeJustShown ||
+      (state.bridge.pendingApprovals.length > 0 && state.settings.visibilityMode !== 'hidden');
+
+    if (shouldReveal) {
+      state.isVisible = true;
+      state.lastRectPayloadKey = '';
+      state.lastDrawnSpriteKey = '';
+      if (welcomeJustShown || state.bridge.pendingApprovals.length > 0) {
+        state.isActivityStackOpen = true;
+        syncRelativeTimeTimer();
+      }
+      armRevealPaintGrace();
+      renderAll();
+      await invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
+      revealHandled = true;
+      finalizeRevealPaintAndRects();
+    } else {
+      renderAll();
+      scheduleInteractiveRectsReport();
+    }
+
+    if (welcomeJustShown && state.isVisible) {
+      triggerTransientAnimation('waving', 2000);
+    } else if (state.isVisible && !state.settings.pureMiniMode) {
+      triggerTransientAnimation('waving', 1300);
+    }
+  } catch {
+    // Guaranteed visibility reveal fallback executes in finally below.
+  } finally {
+    if (
+      !revealHandled &&
+      (state.isVisible || state.settings.visibilityMode === 'always') &&
+      state.settings.visibilityMode !== 'hidden'
+    ) {
+      state.isVisible = true;
+      armRevealPaintGrace();
+      try {
+        renderAll();
+      } catch {
+        // Still attempt native window reveal even if partial render threw.
+      }
+      await invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
+      try {
+        finalizeRevealPaintAndRects();
+      } catch {
+        // Ignore follow-up repaint errors during fallback reveal.
       }
     }
-    if (data.snapshot) applyBridgeState(data.snapshot, { isBootstrap: true });
-  }
-
-  renderAll();
-  await restoreInitialPlacement();
-
-  const welcomeJustShown = Boolean(data && data.welcomeJustShown);
-  const shouldReveal =
-    state.settings.visibilityMode === 'always' ||
-    welcomeJustShown ||
-    (state.bridge.pendingApprovals.length > 0 && state.settings.visibilityMode !== 'hidden');
-
-  if (shouldReveal) {
-    state.isVisible = true;
-    state.lastRectPayloadKey = '';
-    state.lastDrawnSpriteKey = '';
-    if (welcomeJustShown || state.bridge.pendingApprovals.length > 0) {
-      state.isActivityStackOpen = true;
-      syncRelativeTimeTimer();
-    }
-    renderAll();
-    await invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
-  } else {
-    renderAll();
-  }
-
-  scheduleInteractiveRectsReport();
-
-  if (welcomeJustShown && state.isVisible) {
-    triggerTransientAnimation('waving', 2000);
-  } else if (state.isVisible && !state.settings.pureMiniMode) {
-    triggerTransientAnimation('waving', 1300);
   }
 }
 

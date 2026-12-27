@@ -1,4 +1,4 @@
-use crate::models::{unique_suffix, PetSettings, PlatformInfo};
+use crate::models::{append_desktop_log, unique_suffix, PetSettings, PlatformInfo};
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -33,7 +33,14 @@ pub struct SingleInstanceLock {
 impl SingleInstanceLock {
     pub fn acquire(lock_file_name: &str) -> Option<Self> {
         let dir = PetSettings::settings_dir();
-        ensure_dir_private(&dir).ok()?;
+        if let Err(err) = ensure_dir_private(&dir) {
+            append_desktop_log(&format!(
+                "SingleInstanceLock dir creation failed ({}): {}",
+                dir.display(),
+                err
+            ));
+            return None;
+        }
         let lock_path = dir.join(lock_file_name);
 
         let mut opts = OpenOptions::new();
@@ -44,19 +51,33 @@ impl SingleInstanceLock {
             opts.mode(0o600);
         }
 
-        let file = opts.open(&lock_path).ok()?;
+        let file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(err) => {
+                append_desktop_log(&format!(
+                    "SingleInstanceLock lock open failed ({}): {}",
+                    lock_path.display(),
+                    err
+                ));
+                return None;
+            }
+        };
         let mut locked = false;
-        // Bounded retry backoff (up to 10 × 50ms = 500ms) to ride out fast restart teardown.
-        for attempt in 0..10u8 {
+        // Bounded retry backoff (up to 15 × 100ms = 1.5s) to absorb slower Windows WebView2 teardown.
+        for attempt in 0..15u8 {
             if file.try_lock_exclusive().is_ok() {
                 locked = true;
                 break;
             }
-            if attempt < 9 {
-                std::thread::sleep(Duration::from_millis(50));
+            if attempt < 14 {
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         if !locked {
+            append_desktop_log(&format!(
+                "SingleInstanceLock another instance holds lock ({})",
+                lock_path.display()
+            ));
             return None;
         }
         set_file_private(&lock_path);
@@ -249,8 +270,8 @@ pub fn show_window_no_activate(hwnd: *mut core::ffi::c_void) {
     {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SW_SHOWNOACTIVATE,
+            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
         };
         if hwnd.is_null() {
             return;
@@ -265,7 +286,7 @@ pub fn show_window_no_activate(hwnd: *mut core::ffi::c_void) {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
             );
         }
     }

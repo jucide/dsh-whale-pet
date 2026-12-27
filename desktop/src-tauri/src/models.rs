@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use std::time::Duration;
@@ -12,8 +14,10 @@ pub const DEFAULT_BRIDGE_PORT: u16 = 47829;
 pub const DEFAULT_PUSH_PORT: u16 = 47830;
 pub const CANVAS_WIDTH: f64 = 400.0;
 pub const CANVAS_HEIGHT: f64 = 580.0;
+const MAX_DESKTOP_LOG_BYTES: u64 = 128 * 1024;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static DESKTOP_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 pub struct RuntimeConfig {
@@ -135,6 +139,99 @@ pub fn atomic_write_private_file(target: &Path, data: &[u8]) -> Result<(), Strin
             .map(|e| e.to_string())
             .unwrap_or_else(|| "unknown error".to_string())
     ))
+}
+
+fn is_non_empty_env_path(val: &OsStr) -> bool {
+    if val.is_empty() {
+        return false;
+    }
+    match val.to_str() {
+        Some(s) => !s.trim().is_empty(),
+        None => true,
+    }
+}
+
+fn resolve_settings_dir(
+    dsh_home: Option<OsString>,
+    userprofile: Option<OsString>,
+    home_dir: Option<PathBuf>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    if let Some(dsh) = dsh_home.filter(|v| is_non_empty_env_path(v)) {
+        return PathBuf::from(dsh).join("whale-pet");
+    }
+    #[cfg(windows)]
+    if let Some(up) = userprofile.filter(|v| is_non_empty_env_path(v)) {
+        return PathBuf::from(up).join(".dsh").join("whale-pet");
+    }
+    #[cfg(not(windows))]
+    let _ = userprofile;
+
+    home_dir.unwrap_or(temp_dir).join(".dsh").join("whale-pet")
+}
+
+fn append_desktop_log_to_dir(dir: &Path, message: &str) {
+    let _guard = DESKTOP_LOG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if crate::platform::ensure_dir_private(dir).is_err() {
+        return;
+    }
+    let log_path = dir.join("desktop.log");
+    let rotated_path = dir.join("desktop.log.1");
+
+    match fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return;
+            }
+            if meta.len() >= MAX_DESKTOP_LOG_BYTES {
+                match fs::symlink_metadata(&rotated_path) {
+                    Ok(rmeta) if !rmeta.file_type().is_file() => return,
+                    Ok(_) => {
+                        let _ = fs::remove_file(&rotated_path);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return,
+                }
+                if fs::rename(&log_path, &rotated_path).is_err() {
+                    return;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+
+    let clean: String = message
+        .chars()
+        .take(2048)
+        .map(|c| if c == '\r' || c == '\n' || c == '\0' { ' ' } else { c })
+        .collect();
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let line = format!("[{}][pid={}] {}\n", secs, std::process::id(), clean);
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&log_path) {
+        let _ = file.write_all(line.as_bytes());
+        crate::platform::set_file_private(&log_path);
+    }
+}
+
+/// Fail-safe diagnostic logger writing to `settings_dir()/desktop.log` with a single 128 KiB
+/// rotation (`desktop.log.1`). Refuses symlinks, ignores I/O errors, and must never log secrets.
+pub fn append_desktop_log(message: &str) {
+    let dir = PetSettings::settings_dir();
+    append_desktop_log_to_dir(&dir, message);
 }
 
 // MARK: - Spritesheet Contract (V1 / V2 / V3 192x208 8-column sheets)
@@ -429,10 +526,16 @@ impl PetSettings {
     }
 
     pub fn settings_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".dsh")
-            .join("whale-pet")
+        #[cfg(windows)]
+        let userprofile = std::env::var_os("USERPROFILE");
+        #[cfg(not(windows))]
+        let userprofile = None;
+        resolve_settings_dir(
+            std::env::var_os("DSH_HOME"),
+            userprofile,
+            dirs::home_dir(),
+            std::env::temp_dir(),
+        )
     }
 
     pub fn custom_pets_dir() -> PathBuf {
@@ -976,5 +1079,92 @@ mod tests {
         s2.stashed_edge = Some(StashedEdge::Left);
         s2.normalize();
         assert!(s2.stashed_edge.is_none());
+    }
+
+    #[test]
+    fn settings_dir_resolution_precedence_and_temp_fallback() {
+        let temp = PathBuf::from("/tmp/whale-fallback");
+        let home = PathBuf::from("/home/alice");
+
+        let from_dsh = resolve_settings_dir(
+            Some(OsString::from("/custom/dsh")),
+            Some(OsString::from("C:\\Users\\Alice")),
+            Some(home.clone()),
+            temp.clone(),
+        );
+        assert_eq!(from_dsh, PathBuf::from("/custom/dsh").join("whale-pet"));
+
+        // Blank DSH_HOME is ignored.
+        let from_home = resolve_settings_dir(
+            Some(OsString::from("   ")),
+            None,
+            Some(home.clone()),
+            temp.clone(),
+        );
+        assert_eq!(from_home, home.join(".dsh").join("whale-pet"));
+
+        // Fallback uses temp_dir, never ".".
+        let from_temp = resolve_settings_dir(None, None, None, temp.clone());
+        assert_eq!(from_temp, temp.join(".dsh").join("whale-pet"));
+        assert_ne!(from_temp, PathBuf::from(".").join(".dsh").join("whale-pet"));
+
+        #[cfg(windows)]
+        {
+            let from_up = resolve_settings_dir(
+                None,
+                Some(OsString::from("C:\\Users\\Alice")),
+                Some(home),
+                temp,
+            );
+            assert_eq!(
+                from_up,
+                PathBuf::from("C:\\Users\\Alice")
+                    .join(".dsh")
+                    .join("whale-pet")
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_log_appends_rotates_and_refuses_non_files() {
+        let temp_dir = std::env::temp_dir().join(format!("whale-pet-log-{}", unique_suffix()));
+        let log_path = temp_dir.join("desktop.log");
+        let rotated_path = temp_dir.join("desktop.log.1");
+
+        append_desktop_log_to_dir(&temp_dir, "line1\nforged\rline");
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("line1 forged line"));
+        assert_eq!(content.lines().count(), 1);
+
+        // Seed file over 128 KiB to verify single rotation to desktop.log.1.
+        fs::write(&log_path, vec![b'x'; (MAX_DESKTOP_LOG_BYTES as usize) + 16]).unwrap();
+        append_desktop_log_to_dir(&temp_dir, "after rotation");
+        assert!(rotated_path.is_file());
+        assert_eq!(
+            fs::metadata(&rotated_path).unwrap().len(),
+            MAX_DESKTOP_LOG_BYTES + 16
+        );
+        let fresh = fs::read_to_string(&log_path).unwrap();
+        assert!(fresh.contains("after rotation"));
+        assert!(fresh.len() < 256);
+
+        // Refuses non-file (directory) at desktop.log without erroring.
+        let dir_case = temp_dir.join("dir-case");
+        fs::create_dir_all(dir_case.join("desktop.log")).unwrap();
+        append_desktop_log_to_dir(&dir_case, "should be ignored");
+        assert!(dir_case.join("desktop.log").is_dir());
+
+        #[cfg(unix)]
+        {
+            let sym_case = temp_dir.join("sym-case");
+            fs::create_dir_all(&sym_case).unwrap();
+            let target = sym_case.join("victim.txt");
+            fs::write(&target, "untouched").unwrap();
+            std::os::unix::fs::symlink(&target, sym_case.join("desktop.log")).unwrap();
+            append_desktop_log_to_dir(&sym_case, "must not follow symlink");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -871,6 +871,17 @@ def parse_csp_directives(csp: str) -> dict[str, list[str]]:
     return directives
 
 
+def _cargo_target_has_crt_static(tbl: Any) -> bool:
+    if not isinstance(tbl, dict):
+        return False
+    flags = tbl.get("rustflags")
+    if isinstance(flags, list):
+        return any("+crt-static" in str(item) for item in flags)
+    if isinstance(flags, str):
+        return "+crt-static" in flags
+    return False
+
+
 def main() -> int:
     print("== 1. Tauri v2 Config, Cargo, Sprites & Version Parity ==")
     cargo_data = load_toml(TAURI_DIR / "Cargo.toml")
@@ -937,6 +948,44 @@ def main() -> int:
         "Cargo.toml [lib] includes rlib crate-type",
         isinstance(crate_types, list) and "rlib" in crate_types,
         f"crate-type={crate_types}",
+    )
+
+    cargo_cfg_path = TAURI_DIR / ".cargo" / "config.toml"
+    crt_static_ok = False
+    crt_static_detail = "missing desktop/src-tauri/.cargo/config.toml"
+    if cargo_cfg_path.is_file():
+        try:
+            cargo_cfg = load_toml(cargo_cfg_path)
+            target_tbl = cargo_cfg.get("target", {})
+            if isinstance(target_tbl, dict):
+                msvc_cfg_keys = [
+                    str(k)
+                    for k, v in target_tbl.items()
+                    if "cfg(" in str(k) and "msvc" in str(k) and _cargo_target_has_crt_static(v)
+                ]
+                x64_ok = _cargo_target_has_crt_static(target_tbl.get("x86_64-pc-windows-msvc"))
+                arm64_ok = _cargo_target_has_crt_static(target_tbl.get("aarch64-pc-windows-msvc"))
+                if msvc_cfg_keys:
+                    crt_static_ok = True
+                    crt_static_detail = f"configured via {msvc_cfg_keys}"
+                elif x64_ok and arm64_ok:
+                    crt_static_ok = True
+                    crt_static_detail = "x86_64-pc-windows-msvc & aarch64-pc-windows-msvc"
+                else:
+                    crt_static_detail = f"x64={x64_ok}, arm64={arm64_ok}, msvc_cfg={msvc_cfg_keys}"
+            else:
+                crt_static_detail = "missing [target] table"
+        except Exception as exc:
+            crt_static_detail = f"TOML parse error: {exc}"
+    workflow_text_for_cargo = (ROOT / ".github" / "workflows" / "build-desktop-pet.yml").read_text(encoding="utf-8")
+    ci_uses_tauri_workdir = (
+        "working-directory: desktop/src-tauri" in workflow_text_for_cargo
+        and "--manifest-path desktop/src-tauri/Cargo.toml" not in workflow_text_for_cargo
+    )
+    check(
+        ".cargo/config.toml configures +crt-static for Windows MSVC targets & CI activates it via working-directory",
+        crt_static_ok and ci_uses_tauri_workdir,
+        f"{crt_static_detail}; ci_workdir={ci_uses_tauri_workdir}",
     )
 
     build_rs = (TAURI_DIR / "build.rs").read_text(encoding="utf-8")
@@ -1195,6 +1244,23 @@ def main() -> int:
         all(k in sprites_rs for k in ("IHDR", "VP8X", "VP8L", "VP8 ")),
     )
 
+    host_index_js = strip_js_comments((ROOT / "lib" / "index.js").read_text(encoding="utf-8"))
+    protocol_cli_and_env = ("--bridge-port", "--push-port", "--parent-pid", "DSH_WHALE_PET_TOKEN")
+    protocol_endpoints = ("/api/state", "/api/approval", "/api/quick-chat", "/api/focus", "/shutdown")
+    missing_host_proto = [
+        tok for tok in (*protocol_cli_and_env, *protocol_endpoints) if tok not in host_index_js
+    ]
+    missing_rust_cli_env = [tok for tok in protocol_cli_and_env if tok not in main_rs]
+    missing_rust_endpoints = [tok for tok in protocol_endpoints if tok not in bridge_rs]
+    missing_rust_proto = missing_rust_cli_env + missing_rust_endpoints
+    check(
+        "Host (lib/index.js) <-> Rust (main.rs/bridge.rs) protocol contract parity",
+        not missing_host_proto and not missing_rust_proto,
+        "9/9 CLI flags, env & endpoints matched"
+        if not missing_host_proto and not missing_rust_proto
+        else f"missing_host={missing_host_proto}, missing_rust={missing_rust_proto}",
+    )
+
     for rfile in rust_files:
         ok, msg = check_rust_delimiters(rfile)
         check(f"Rust delimiter balance: {rfile.name}", ok, msg)
@@ -1278,6 +1344,17 @@ def main() -> int:
         "desktop/ui/js/*.js contains zero innerHTML/outerHTML/insertAdjacentHTML sinks",
         not unsafe_dom_hits,
         "clean" if not unsafe_dom_hits else f"found={unsafe_dom_hits}",
+    )
+
+    client_js_stripped = strip_js_comments((ROOT / "lib" / "client.js").read_text(encoding="utf-8"))
+    client_unsafe_dom_hits = [
+        sink for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML")
+        if re.search(rf"\b{sink}\b", client_js_stripped)
+    ]
+    check(
+        "lib/client.js contains zero innerHTML/outerHTML/insertAdjacentHTML sinks",
+        not client_unsafe_dom_hits,
+        "clean" if not client_unsafe_dom_hits else f"found={client_unsafe_dom_hits}",
     )
 
     print("\n== 5. GitHub Actions CI Workflow Checks ==")
