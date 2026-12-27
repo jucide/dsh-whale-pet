@@ -328,6 +328,8 @@ private struct SpriteMascotLayerView: NSViewRepresentable {
 struct OverlayRootView: View {
     @ObservedObject var controller: PetOverlayController
     @ObservedObject var bridge: DshBridge
+    @State private var isMascotDropTargeted = false
+    @State private var isPillDropTargeted = false
 
     init(controller: PetOverlayController) {
         self.controller = controller
@@ -347,12 +349,16 @@ struct OverlayRootView: View {
             VStack(spacing: 8) {
                 if controller.expandsUpward {
                     Spacer(minLength: 0)
+                        .layoutPriority(-1)
                     auxiliarySurfaces
                     petAndPillStack
+                        .zIndex(controller.isContextMenuOpen ? 10 : 0)
                 } else {
                     petAndPillStack
+                        .zIndex(controller.isContextMenuOpen ? 10 : 0)
                     auxiliarySurfaces
                     Spacer(minLength: 0)
+                        .layoutPriority(-1)
                 }
             }
             .padding(.vertical, 16)
@@ -369,6 +375,24 @@ struct OverlayRootView: View {
         }
         .onChange(of: bridge.pendingApprovals) { _, _ in
             controller.refreshAnimationLoop(force: false)
+        }
+        .onChange(of: isMascotDropTargeted) { _, _ in
+            let combined = isMascotDropTargeted || isPillDropTargeted
+            if controller.isFileDropTargeted != combined {
+                controller.isFileDropTargeted = combined
+            }
+        }
+        .onChange(of: isPillDropTargeted) { _, _ in
+            let combined = isMascotDropTargeted || isPillDropTargeted
+            if controller.isFileDropTargeted != combined {
+                controller.isFileDropTargeted = combined
+            }
+        }
+        .onChange(of: controller.isFileDropTargeted) { _, targeted in
+            if !targeted {
+                if isMascotDropTargeted { isMascotDropTargeted = false }
+                if isPillDropTargeted { isPillDropTargeted = false }
+            }
         }
     }
 
@@ -390,8 +414,8 @@ struct OverlayRootView: View {
                     ViewThatFits(in: .vertical) {
                         approvalCards.fixedSize(horizontal: false, vertical: true)
                         ScrollView { approvalCards }
-                            .frame(height: approvalBudget)
                     }
+                    .frame(maxHeight: approvalBudget)
                 }
                 .frame(width: 344)
                 .background(
@@ -487,25 +511,29 @@ struct OverlayRootView: View {
                             )
                         }
                     }
-                    .onDrop(of: [UTType.fileURL], isTargeted: $controller.isFileDropTargeted) { providers in
-                        guard controller.settings.pureMiniMode else { return false }
+                    .onDrop(of: [UTType.fileURL], isTargeted: $isPillDropTargeted) { providers in
+                        guard !controller.quickChatSending else { return false }
                         let hasFile = providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
                         guard hasFile else { return false }
                         FileDropLoader.loadFileURLs(from: providers) { urls in
                             guard !urls.isEmpty else { return }
                             Task { @MainActor in
+                                guard !controller.quickChatSending else { return }
                                 controller.attachDroppedFileURLs(urls)
                             }
                         }
                         return true
                     }
                     .overlay {
-                        if controller.settings.pureMiniMode && controller.isFileDropTargeted {
+                        if isPillDropTargeted && !controller.quickChatSending {
                             Capsule()
                                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
                                 .foregroundStyle(Color.accentColor)
                                 .background(Capsule().fill(Color.accentColor.opacity(0.14)))
                         }
+                    }
+                    .onDisappear {
+                        if isPillDropTargeted { isPillDropTargeted = false }
                     }
                     .overlay(alignment: .topLeading) {
                         if controller.settings.pureMiniMode && controller.isContextMenuOpen {
@@ -553,19 +581,21 @@ struct OverlayRootView: View {
                     controller.isHoveringPet = hovering
                     controller.refreshAnimationLoop(force: false)
                 }
-                .onDrop(of: [UTType.fileURL], isTargeted: $controller.isFileDropTargeted) { providers in
+                .onDrop(of: [UTType.fileURL], isTargeted: $isMascotDropTargeted) { providers in
+                    guard !controller.quickChatSending else { return false }
                     let hasFile = providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
                     guard hasFile else { return false }
                     FileDropLoader.loadFileURLs(from: providers) { urls in
                         guard !urls.isEmpty else { return }
                         Task { @MainActor in
+                            guard !controller.quickChatSending else { return }
                             controller.attachDroppedFileURLs(urls)
                         }
                     }
                     return true
                 }
                 .overlay {
-                    if controller.isFileDropTargeted && !controller.settings.pureMiniMode {
+                    if isMascotDropTargeted && !controller.settings.pureMiniMode && !controller.quickChatSending {
                         RoundedRectangle(cornerRadius: 18)
                             .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
                             .foregroundStyle(Color.accentColor)
@@ -578,6 +608,9 @@ struct OverlayRootView: View {
                                     .background(Capsule().fill(.ultraThinMaterial))
                             )
                     }
+                }
+                .onDisappear {
+                    if isMascotDropTargeted { isMascotDropTargeted = false }
                 }
 
             if bridge.aggregatePetState != .idle && !controller.isDragging {
@@ -798,6 +831,7 @@ private struct QuickChatBarView: View {
                                     Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(controller.quickChatSending)
                                 .help("移除附件")
                             }
                             .padding(.horizontal, 8)
@@ -872,18 +906,20 @@ private struct QuickChatBarView: View {
         .frame(width: 344)
         .background(LiquidGlassCardBackground(cornerRadius: 18, tintOpacity: controller.settings.glassTintOpacity, useLiveBlur: !controller.isLowPowerMode))
         .overlay {
-            if isLocalDropTargeted {
+            if isLocalDropTargeted && !controller.quickChatSending {
                 RoundedRectangle(cornerRadius: 18)
                     .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
                     .foregroundStyle(Color.accentColor)
             }
         }
         .onDrop(of: [UTType.fileURL], isTargeted: $isLocalDropTargeted) { providers in
+            guard !controller.quickChatSending else { return false }
             let hasFile = providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
             guard hasFile else { return false }
             FileDropLoader.loadFileURLs(from: providers) { urls in
                 guard !urls.isEmpty else { return }
                 Task { @MainActor in
+                    guard !controller.quickChatSending else { return }
                     controller.attachDroppedFileURLs(urls)
                 }
             }
@@ -909,6 +945,7 @@ private struct ActivityStackView: View {
     @ObservedObject var controller: PetOverlayController
     @ObservedObject var bridge: DshBridge
     let maxHeight: CGFloat
+    @State private var timelineOrigin = Date()
 
     init(controller: PetOverlayController, maxHeight: CGFloat) {
         self.controller = controller
@@ -978,27 +1015,37 @@ private struct ActivityStackView: View {
                 .padding(.vertical, 14)
             } else {
                 let scrollMaxHeight = max(100, min(268, maxHeight - 40))
-                TimelineView(.periodic(from: .now, by: 30)) { timeline in
-                    let listContent = VStack(spacing: 6) {
-                        ForEach(bridge.pendingApprovals) { req in
-                            ApprovalReviewCard(request: req, controller: controller)
-                        }
-                        ForEach(bridge.sessions) { item in
-                            ActivityCardRow(item: item, controller: controller, referenceDate: timeline.date)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
-
-                    ViewThatFits(in: .vertical) {
-                        listContent.fixedSize(horizontal: false, vertical: true)
-                        ScrollView { listContent }.frame(height: scrollMaxHeight)
+                if controller.isPowerPaused || !controller.isOverlayVisible {
+                    activityListContent(referenceDate: Date(), scrollMaxHeight: scrollMaxHeight)
+                } else {
+                    TimelineView(.periodic(from: timelineOrigin, by: 30)) { timeline in
+                        activityListContent(referenceDate: timeline.date, scrollMaxHeight: scrollMaxHeight)
                     }
                 }
             }
         }
         .frame(width: 344)
         .background(LiquidGlassCardBackground(cornerRadius: 18, tintOpacity: controller.settings.glassTintOpacity, useLiveBlur: !controller.isLowPowerMode))
+    }
+
+    @ViewBuilder
+    private func activityListContent(referenceDate: Date, scrollMaxHeight: CGFloat) -> some View {
+        let listContent = VStack(spacing: 6) {
+            ForEach(bridge.pendingApprovals) { req in
+                ApprovalReviewCard(request: req, controller: controller)
+            }
+            ForEach(bridge.sessions) { item in
+                ActivityCardRow(item: item, controller: controller, referenceDate: referenceDate)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 8)
+
+        ViewThatFits(in: .vertical) {
+            listContent.fixedSize(horizontal: false, vertical: true)
+            ScrollView { listContent }
+        }
+        .frame(maxHeight: scrollMaxHeight)
     }
 }
 
@@ -1020,6 +1067,7 @@ private struct ActivityCardRow: View {
     }
 
     private var formattedRelativeTime: String {
+        guard item.updatedAt != .distantPast, item.updatedAt.timeIntervalSince1970 > 0 else { return "刚刚" }
         let raw = referenceDate.timeIntervalSince(item.updatedAt)
         guard raw.isFinite else { return "刚刚" }
         let clamped = min(max(0.0, raw), Double(Int.max / 2))
@@ -1108,7 +1156,8 @@ private struct ApprovalReviewCard: View {
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(amberAccent)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
                 Spacer(minLength: 4)
                 Text(request.conversationTitle)
                     .font(.system(size: 10.5))

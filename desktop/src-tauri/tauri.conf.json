@@ -1,6 +1,6 @@
 {
   "productName": "WhalePet",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "identifier": "com.deepseek.dsh.whalepet",
   "build": {
     "frontendDist": "../ui"

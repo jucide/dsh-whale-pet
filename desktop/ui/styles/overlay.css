@@ -66,6 +66,11 @@ body {
   display: none !important;
 }
 
+.stashed-placeholder {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 #overlay-root {
   width: min(400px, 100vw);
   height: min(580px, 100vh);
@@ -824,7 +829,8 @@ body {
 }
 
 .activity-row:hover .row-mute-btn,
-.row-mute-btn:focus-visible {
+.row-mute-btn:focus-visible,
+.row-mute-btn.muted {
   opacity: 1;
 }
 

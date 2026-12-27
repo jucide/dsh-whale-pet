@@ -10,7 +10,7 @@ use models::{
     BootstrapPayload, CapabilitiesPayload, DragStateSnapshot, DragStepResult, FileDropPayload,
     HotkeyPayload, InteractiveRect, MonitorInfo, MonitorsPayload, PetDescriptor, PetSettings,
     PetVisibilityMode, PhysicalRectPayload, PlatformInfo, PowerStatePayload, RuntimeConfig,
-    TransientAnimationPayload, TrayActionPayload,
+    TransientAnimationPayload, TrayActionPayload, CANVAS_HEIGHT, CANVAS_WIDTH,
 };
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -235,26 +235,51 @@ fn monitors_topology_signature(p: &MonitorsPayload) -> String {
     sig
 }
 
+fn persist_latest_settings_with<F>(
+    settings_arc: &Arc<Mutex<PetSettings>>,
+    io_lock: &Arc<Mutex<Option<PetSettings>>>,
+    disk_dirty: &Arc<AtomicBool>,
+    mut save_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&PetSettings) -> Result<(), String>,
+{
+    let mut last_persisted = io_lock
+        .lock()
+        .map_err(|_| "设置写入锁异常".to_string())?;
+    for _ in 0..4 {
+        if !disk_dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let latest = {
+            let guard = settings_arc
+                .lock()
+                .map_err(|_| "设置状态锁异常".to_string())?;
+            if last_persisted.as_ref() == Some(&*guard) {
+                disk_dirty.store(false, Ordering::Release);
+                return Ok(());
+            }
+            guard.clone()
+        };
+        save_fn(&latest)?;
+        let persisted_ref = last_persisted.insert(latest);
+        let guard = settings_arc
+            .lock()
+            .map_err(|_| "设置状态锁异常".to_string())?;
+        if *guard == *persisted_ref {
+            disk_dirty.store(false, Ordering::Release);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 fn persist_latest_settings_blocking(
     settings_arc: &Arc<Mutex<PetSettings>>,
     io_lock: &Arc<Mutex<Option<PetSettings>>>,
     disk_dirty: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let mut last_persisted = io_lock
-        .lock()
-        .map_err(|_| "设置写入锁异常".to_string())?;
-    let latest = settings_arc
-        .lock()
-        .map_err(|_| "设置状态锁异常".to_string())?
-        .clone();
-    if last_persisted.as_ref() == Some(&latest) {
-        disk_dirty.store(false, Ordering::Release);
-        return Ok(());
-    }
-    latest.save()?;
-    *last_persisted = Some(latest);
-    disk_dirty.store(false, Ordering::Release);
-    Ok(())
+    persist_latest_settings_with(settings_arc, io_lock, disk_dirty, |latest| latest.save())
 }
 
 fn spawn_persist_latest_settings(state: &AppState) {
@@ -296,6 +321,9 @@ fn apply_overlay_visibility(
         } else if visible && s.visibility_mode == PetVisibilityMode::Hidden {
             s.visibility_mode = PetVisibilityMode::Always;
             dirty = true;
+        }
+        if dirty {
+            state.settings_disk_dirty.store(true, Ordering::Release);
         }
         let mode = s.visibility_mode;
         let updated = if dirty { Some(s.clone()) } else { None };
@@ -339,6 +367,22 @@ fn apply_overlay_visibility(
             {
                 let _ = main_win.show();
             }
+            let valid_scale = main_win
+                .scale_factor()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0);
+            match (main_win.outer_position().ok(), valid_scale) {
+                (Some(pos), Some(scale)) => {
+                    tracker_for_ui.update_window_geometry(pos.x, pos.y, scale);
+                }
+                (Some(pos), None) => {
+                    tracker_for_ui.update_window_position(pos.x, pos.y);
+                }
+                (None, Some(scale)) => {
+                    tracker_for_ui.update_window_scale(scale);
+                }
+                (None, None) => {}
+            }
             tracker_for_ui.set_overlay_visible(true);
             tracker_for_ui.sync_ignore_cursor_on_show(&main_win);
             if was_hidden {
@@ -364,7 +408,6 @@ fn apply_overlay_visibility(
 
     let had_settings_change = updated_settings.is_some();
     if let Some(s) = updated_settings {
-        state.settings_disk_dirty.store(true, Ordering::Release);
         spawn_persist_latest_settings(state);
         let _ = app.emit("whale://settings-updated", s);
     }
@@ -511,6 +554,11 @@ fn perform_shutdown(app: &AppHandle) {
     let _ = app.remove_tray_by_id(TRAY_ID);
     state.tracker.shutdown();
     state.bridge.shutdown();
+    let _ = persist_latest_settings_blocking(
+        &state.settings,
+        &state.settings_io_lock,
+        &state.settings_disk_dirty,
+    );
     // Keep `instance_lock` held until process exit so a fast restart cannot race teardown.
 }
 
@@ -554,10 +602,10 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 if s.visibility_mode == PetVisibilityMode::Hidden {
                     s.visibility_mode = PetVisibilityMode::Always;
                 }
+                state.settings_disk_dirty.store(true, Ordering::Release);
                 s.clone()
             });
             if let Some(s) = next {
-                state.settings_disk_dirty.store(true, Ordering::Release);
                 spawn_persist_latest_settings(&state);
                 let _ = app.emit("whale://settings-updated", s);
             }
@@ -578,7 +626,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             app.exit(0);
         }
         other if other.starts_with("pet:") => {
-            let pet_id = other.trim_start_matches("pet:").to_string();
+            let pet_id = other.strip_prefix("pet:").unwrap_or(other).to_string();
             let exists = state
                 .pets
                 .lock()
@@ -593,10 +641,10 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 if s.visibility_mode == PetVisibilityMode::Hidden {
                     s.visibility_mode = PetVisibilityMode::Always;
                 }
+                state.settings_disk_dirty.store(true, Ordering::Release);
                 s.clone()
             });
             if let Some(s) = next {
-                state.settings_disk_dirty.store(true, Ordering::Release);
                 spawn_persist_latest_settings(&state);
                 let _ = app.emit("whale://settings-updated", s);
             }
@@ -644,6 +692,7 @@ fn get_bootstrap_state(
     let pets = state.pets.lock().map(|g| g.clone()).unwrap_or_default();
     let snapshot = state.bridge.snapshot();
     let monitors = collect_monitors_payload(&app, state.platform_info.is_pure_wayland);
+    let power_state = state.bridge.power_state();
     let is_visible = state.overlay_visible.load(Ordering::SeqCst);
     let capabilities = CapabilitiesPayload {
         is_wayland: state.platform_info.is_pure_wayland,
@@ -674,6 +723,7 @@ fn get_bootstrap_state(
         bridge_port: state.bridge.bridge_port(),
         snapshot,
         monitors,
+        power_state,
         welcome_just_shown,
     }
 }
@@ -688,24 +738,25 @@ async fn save_settings(
     settings.normalize();
     let should_persist = persist.unwrap_or(true);
 
-    let (changed, prev_visibility, rebuild_tray) = if let Ok(mut guard) = state.settings.lock() {
-        let changed = *guard != settings;
-        let prev_vis = guard.visibility_mode;
-        let needs_rebuild = guard.selected_pet_id != settings.selected_pet_id
-            || guard.pure_mini_mode != settings.pure_mini_mode
-            || guard.stashed_edge != settings.stashed_edge
-            || prev_vis != settings.visibility_mode;
-        *guard = settings.clone();
-        (changed, prev_vis, needs_rebuild)
-    } else {
-        (true, settings.visibility_mode, false)
-    };
+    let (changed, was_dirty, prev_visibility, rebuild_tray) =
+        if let Ok(mut guard) = state.settings.lock() {
+            let changed = *guard != settings;
+            let prev_vis = guard.visibility_mode;
+            let needs_rebuild = guard.selected_pet_id != settings.selected_pet_id
+                || guard.pure_mini_mode != settings.pure_mini_mode
+                || guard.stashed_edge != settings.stashed_edge
+                || prev_vis != settings.visibility_mode;
+            *guard = settings.clone();
+            if changed {
+                state.settings_disk_dirty.store(true, Ordering::Release);
+            }
+            let dirty = state.settings_disk_dirty.load(Ordering::Acquire);
+            (changed, dirty, prev_vis, needs_rebuild)
+        } else {
+            state.settings_disk_dirty.store(true, Ordering::Release);
+            (true, true, settings.visibility_mode, false)
+        };
 
-    if changed {
-        state.settings_disk_dirty.store(true, Ordering::Release);
-    }
-
-    let was_dirty = state.settings_disk_dirty.load(Ordering::Acquire);
     if should_persist && (changed || was_dirty) {
         let settings_arc = Arc::clone(&state.settings);
         let io_lock = Arc::clone(&state.settings_io_lock);
@@ -877,13 +928,13 @@ async fn delete_custom_pet(
     let fallback_settings = state.settings.lock().ok().and_then(|mut s| {
         if s.selected_pet_id == pet_id {
             s.selected_pet_id = "whale-chan".to_string();
+            state.settings_disk_dirty.store(true, Ordering::Release);
             Some(s.clone())
         } else {
             None
         }
     });
     if let Some(s) = fallback_settings {
-        state.settings_disk_dirty.store(true, Ordering::Release);
         let settings_arc = Arc::clone(&state.settings);
         let io_lock = Arc::clone(&state.settings_io_lock);
         let disk_dirty = Arc::clone(&state.settings_disk_dirty);
@@ -951,13 +1002,13 @@ async fn dismiss_welcome_card(
     let updated = state.settings.lock().ok().and_then(|mut s| {
         if !s.has_seen_welcome {
             s.has_seen_welcome = true;
+            state.settings_disk_dirty.store(true, Ordering::Release);
             Some(s.clone())
         } else {
             None
         }
     });
     if let Some(s) = updated {
-        state.settings_disk_dirty.store(true, Ordering::Release);
         let settings_arc = Arc::clone(&state.settings);
         let io_lock = Arc::clone(&state.settings_io_lock);
         let disk_dirty = Arc::clone(&state.settings_disk_dirty);
@@ -1122,6 +1173,221 @@ fn set_drag_active(
     })
 }
 
+fn sanitize_scale_factor(raw: f64, fallback: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 {
+        raw
+    } else if fallback.is_finite() && fallback > 0.0 {
+        fallback
+    } else {
+        1.0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonitorRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale_factor: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rect_intersection_area(
+    ax: f64,
+    ay: f64,
+    aw: f64,
+    ah: f64,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> f64 {
+    let ix = (ax + aw).min(bx + bw) - ax.max(bx);
+    let iy = (ay + ah).min(by + bh) - ay.max(by);
+    if ix > 0.0 && iy > 0.0 {
+        ix * iy
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_drag_target_for_monitors(
+    cursor_x: f64,
+    cursor_y: f64,
+    start_win_x: f64,
+    start_win_y: f64,
+    dx: f64,
+    dy: f64,
+    grab_local: Option<(f64, f64)>,
+    win_scale: f64,
+    monitors: &[MonitorRect],
+) -> (f64, f64, f64) {
+    let safe_win_scale = sanitize_scale_factor(win_scale, 1.0);
+    let cursor_mon = monitors.iter().find(|m| {
+        cursor_x >= m.x
+            && cursor_x < m.x + m.width
+            && cursor_y >= m.y
+            && cursor_y < m.y + m.height
+    });
+    let target_scale = cursor_mon
+        .map(|m| sanitize_scale_factor(m.scale_factor, safe_win_scale))
+        .unwrap_or(safe_win_scale);
+
+    // Preserve logical grab point across mixed-DPI monitor transitions.
+    let (mut target_x, mut target_y) = if let Some((grab_lx, grab_ly)) = grab_local {
+        (
+            cursor_x - grab_lx * target_scale,
+            cursor_y - grab_ly * target_scale,
+        )
+    } else {
+        (start_win_x + dx, start_win_y + dy)
+    };
+
+    let Some(m) = cursor_mon else {
+        return (target_x, target_y, target_scale);
+    };
+
+    let crossing_dpi = (target_scale - safe_win_scale).abs() > 0.01;
+    let has_other_dpi = monitors.iter().any(|other| {
+        let os = sanitize_scale_factor(other.scale_factor, target_scale);
+        (os - target_scale).abs() > 0.01
+    });
+    if !crossing_dpi && !has_other_dpi {
+        return (target_x, target_y, target_scale);
+    }
+
+    let m_left = m.x;
+    let m_right = m.x + m.width;
+    let m_top = m.y;
+    let m_bottom = m.y + m.height;
+    let cur_w = CANVAS_WIDTH * safe_win_scale;
+    let cur_h = CANVAS_HEIGHT * safe_win_scale;
+    let target_w = CANVAS_WIDTH * target_scale;
+    let target_h = CANVAS_HEIGHT * target_scale;
+    let min_half_w = (cur_w * 0.5).min(target_w * 0.5);
+    let max_half_w = (cur_w * 0.5).max(target_w * 0.5);
+    let min_half_h = (cur_h * 0.5).min(target_h * 0.5);
+    let max_half_h = (cur_h * 0.5).max(target_h * 0.5);
+    let max_w = cur_w.max(target_w);
+    let max_h = cur_h.max(target_h);
+
+    let mut clamp_left = crossing_dpi;
+    let mut clamp_right = crossing_dpi;
+    let mut clamp_top = crossing_dpi;
+    let mut clamp_bottom = crossing_dpi;
+
+    for other in monitors {
+        let other_scale = sanitize_scale_factor(other.scale_factor, target_scale);
+        if (other_scale - target_scale).abs() <= 0.01 {
+            continue;
+        }
+        let seam_tol = 8.0 * target_scale.max(other_scale).max(1.0);
+        let o_left = other.x;
+        let o_right = other.x + other.width;
+        let o_top = other.y;
+        let o_bottom = other.y + other.height;
+
+        let y_overlaps = target_y < o_bottom + seam_tol && target_y + max_h > o_top - seam_tol;
+        let x_overlaps = target_x < o_right + seam_tol && target_x + max_w > o_left - seam_tol;
+
+        if o_left < m_left && (o_right - m_left).abs() <= seam_tol && y_overlaps {
+            clamp_left = true;
+        }
+        if o_right > m_right && (o_left - m_right).abs() <= seam_tol && y_overlaps {
+            clamp_right = true;
+        }
+        if o_top < m_top && (o_bottom - m_top).abs() <= seam_tol && x_overlaps {
+            clamp_top = true;
+        }
+        if o_bottom > m_bottom && (o_top - m_bottom).abs() <= seam_tol && x_overlaps {
+            clamp_bottom = true;
+        }
+    }
+
+    // Keep both current-DPI and target-DPI window centers across mixed-DPI seams on the
+    // cursor's monitor so Windows WM_DPICHANGED cannot ping-pong between scale factors.
+    let min_x = m_left + 1.0 - min_half_w;
+    let max_x = m_right - 1.0 - max_half_w;
+    if clamp_left && clamp_right {
+        if min_x <= max_x {
+            target_x = target_x.clamp(min_x, max_x);
+        } else {
+            target_x = m_left + m.width * 0.5 - target_w * 0.5;
+        }
+    } else if clamp_left {
+        target_x = target_x.max(min_x);
+    } else if clamp_right {
+        target_x = target_x.min(max_x);
+    }
+
+    let min_y = m_top + 1.0 - min_half_h;
+    let max_y = m_bottom - 1.0 - max_half_h;
+    if clamp_top && clamp_bottom {
+        if min_y <= max_y {
+            target_y = target_y.clamp(min_y, max_y);
+        } else {
+            target_y = m_top + m.height * 0.5 - target_h * 0.5;
+        }
+    } else if clamp_top {
+        target_y = target_y.max(min_y);
+    } else if clamp_bottom {
+        target_y = target_y.min(max_y);
+    }
+
+    if clamp_left || clamp_right || clamp_top || clamp_bottom {
+        for &(w, h) in &[(cur_w, cur_h), (target_w, target_h)] {
+            let area_on_m = rect_intersection_area(
+                target_x, target_y, w, h, m_left, m_top, m.width, m.height,
+            );
+            let mut max_other_area = 0.0_f64;
+            for other in monitors {
+                let other_scale = sanitize_scale_factor(other.scale_factor, target_scale);
+                if (other_scale - target_scale).abs() <= 0.01 {
+                    continue;
+                }
+                let area = rect_intersection_area(
+                    target_x,
+                    target_y,
+                    w,
+                    h,
+                    other.x,
+                    other.y,
+                    other.width,
+                    other.height,
+                );
+                if area > max_other_area {
+                    max_other_area = area;
+                }
+            }
+            if max_other_area >= area_on_m && max_other_area > 0.0 {
+                let full_in_min_x = m_left + 1.0;
+                let full_in_max_x = m_right - 1.0 - w;
+                if clamp_left && !clamp_right {
+                    target_x = target_x.max(full_in_min_x.min(m_right - 1.0 - w * 0.5));
+                } else if clamp_right && !clamp_left {
+                    target_x = target_x.min(full_in_max_x.max(m_left + 1.0 - w * 0.5));
+                } else if clamp_left && clamp_right && full_in_min_x <= full_in_max_x {
+                    target_x = target_x.clamp(full_in_min_x, full_in_max_x);
+                }
+
+                let full_in_min_y = m_top + 1.0;
+                let full_in_max_y = m_bottom - 1.0 - h;
+                if clamp_top && !clamp_bottom {
+                    target_y = target_y.max(full_in_min_y.min(m_bottom - 1.0 - h * 0.5));
+                } else if clamp_bottom && !clamp_top {
+                    target_y = target_y.min(full_in_max_y.max(m_top + 1.0 - h * 0.5));
+                } else if clamp_top && clamp_bottom && full_in_min_y <= full_in_max_y {
+                    target_y = target_y.clamp(full_in_min_y, full_in_max_y);
+                }
+            }
+        }
+    }
+
+    (target_x, target_y, target_scale)
+}
+
 #[tauri::command]
 fn step_drag_from_cursor(
     app: AppHandle,
@@ -1150,18 +1416,35 @@ fn step_drag_from_cursor(
     let dx = cursor_x - start_cursor_x;
     let dy = cursor_y - start_cursor_y;
 
-    let scale = main_win.scale_factor().unwrap_or(1.0);
-    // Preserve logical grab point across mixed-DPI monitor transitions.
-    let (raw_target_x, raw_target_y) =
-        if let Some((grab_lx, grab_ly)) = state.tracker.drag_grab_local() {
-            if scale.is_finite() && scale > 0.0 {
-                (cursor_x - grab_lx * scale, cursor_y - grab_ly * scale)
-            } else {
-                (start_win_x + dx, start_win_y + dy)
+    let win_scale = sanitize_scale_factor(main_win.scale_factor().unwrap_or(1.0), 1.0);
+    let monitors: Vec<MonitorRect> = main_win
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            MonitorRect {
+                x: pos.x as f64,
+                y: pos.y as f64,
+                width: size.width as f64,
+                height: size.height as f64,
+                scale_factor: m.scale_factor(),
             }
-        } else {
-            (start_win_x + dx, start_win_y + dy)
-        };
+        })
+        .collect();
+
+    let (raw_target_x, raw_target_y, target_scale) = compute_drag_target_for_monitors(
+        cursor_x,
+        cursor_y,
+        start_win_x,
+        start_win_y,
+        dx,
+        dy,
+        state.tracker.drag_grab_local(),
+        win_scale,
+        &monitors,
+    );
 
     let target_x = raw_target_x
         .clamp(-MAX_WINDOW_COORD, MAX_WINDOW_COORD)
@@ -1178,20 +1461,26 @@ fn step_drag_from_cursor(
         let _ = main_win.set_position(PhysicalPosition::new(target_x, target_y));
     }
 
-    let post_scale = main_win.scale_factor().unwrap_or(scale);
+    let actual_pos = main_win
+        .outer_position()
+        .unwrap_or_else(|_| PhysicalPosition::new(target_x, target_y));
+    let actual_scale = sanitize_scale_factor(
+        main_win.scale_factor().unwrap_or(target_scale),
+        target_scale,
+    );
     state
         .tracker
-        .update_window_geometry(target_x, target_y, post_scale);
+        .update_window_geometry(actual_pos.x, actual_pos.y, actual_scale);
 
     Ok(DragStepResult {
-        moved,
+        moved: moved || actual_pos.x != current.x || actual_pos.y != current.y,
         cursor_x,
         cursor_y,
-        win_x: target_x,
-        win_y: target_y,
+        win_x: actual_pos.x,
+        win_y: actual_pos.y,
         dx,
         dy,
-        scale_factor: post_scale,
+        scale_factor: actual_scale,
     })
 }
 
@@ -1217,7 +1506,13 @@ fn set_window_position(
     main_win
         .set_position(PhysicalPosition::new(ix, iy))
         .map_err(|e| format!("移动窗口失败: {}", e))?;
-    state.tracker.update_window_position(ix, iy);
+    let actual_pos = main_win
+        .outer_position()
+        .unwrap_or_else(|_| PhysicalPosition::new(ix, iy));
+    let scale = sanitize_scale_factor(main_win.scale_factor().unwrap_or(1.0), 1.0);
+    state
+        .tracker
+        .update_window_geometry(actual_pos.x, actual_pos.y, scale);
     Ok(())
 }
 
@@ -1753,4 +2048,205 @@ pub fn run(config: RuntimeConfig) {
             perform_shutdown(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_latest_settings_re_flushes_mutation_made_during_write() {
+        let s1 = PetSettings {
+            mascot_width_px: 140.0,
+            ..PetSettings::default()
+        };
+        let mut s2 = s1.clone();
+        s2.mascot_width_px = 180.0;
+
+        let settings = Arc::new(Mutex::new(s1));
+        let io_lock = Arc::new(Mutex::new(None));
+        let disk_dirty = Arc::new(AtomicBool::new(true));
+
+        let mut saved_widths = Vec::new();
+        let mut injected = false;
+        let settings_for_hook = Arc::clone(&settings);
+        let dirty_for_hook = Arc::clone(&disk_dirty);
+
+        persist_latest_settings_with(&settings, &io_lock, &disk_dirty, |latest| {
+            saved_widths.push(latest.mascot_width_px);
+            if !injected {
+                injected = true;
+                let mut g = settings_for_hook.lock().unwrap();
+                *g = s2.clone();
+                dirty_for_hook.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(saved_widths, vec![140.0, 180.0]);
+        assert!(!disk_dirty.load(Ordering::Acquire));
+        assert_eq!(io_lock.lock().unwrap().as_ref(), Some(&s2));
+    }
+
+    #[test]
+    fn persist_latest_settings_keeps_dirty_true_if_bounded_loop_exhausted() {
+        let s = PetSettings {
+            mascot_width_px: 100.0,
+            ..PetSettings::default()
+        };
+        let settings = Arc::new(Mutex::new(s));
+        let io_lock = Arc::new(Mutex::new(None));
+        let disk_dirty = Arc::new(AtomicBool::new(true));
+
+        let mut writes = 0usize;
+        let settings_for_hook = Arc::clone(&settings);
+        let dirty_for_hook = Arc::clone(&disk_dirty);
+
+        persist_latest_settings_with(&settings, &io_lock, &disk_dirty, |_| {
+            writes += 1;
+            let mut g = settings_for_hook.lock().unwrap();
+            g.mascot_width_px += 10.0;
+            dirty_for_hook.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(writes, 4);
+        assert!(disk_dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mixed_dpi_drag_prevents_seam_ping_pong_and_preserves_single_monitor() {
+        let mon_1x = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale_factor: 1.0,
+        };
+        let mon_2x = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2160.0,
+            scale_factor: 2.0,
+        };
+        let mixed = [mon_1x, mon_2x];
+
+        // Crossing 1.0 -> 2.0 with off-center grab (grab_lx = 250 > CANVAS_WIDTH/2):
+        // both pre-DPI and post-DPI centers must stay on mon_2x (>= 1920).
+        let (x1, _y1, s1) = compute_drag_target_for_monitors(
+            1925.0,
+            500.0,
+            1600.0,
+            100.0,
+            325.0,
+            400.0,
+            Some((250.0, 440.0)),
+            1.0,
+            &mixed,
+        );
+        assert!((s1 - 2.0).abs() < 1e-6);
+        assert!(x1 + CANVAS_WIDTH * 0.5 * 1.0 > 1920.0);
+        assert!(x1 + CANVAS_WIDTH * 0.5 * 2.0 > 1920.0);
+
+        // Next frame after WM_DPICHANGED (win_scale == 2.0): must NOT straddle back onto mon_1x.
+        let (x2, _y2, s2) = compute_drag_target_for_monitors(
+            1926.0,
+            500.0,
+            1600.0,
+            100.0,
+            326.0,
+            400.0,
+            Some((250.0, 440.0)),
+            2.0,
+            &mixed,
+        );
+        assert!((s2 - 2.0).abs() < 1e-6);
+        assert!(x2 + CANVAS_WIDTH * 0.5 * 2.0 > 1920.0);
+
+        // Crossing 2.0 -> 1.0 near bottom of 1080p monitor beside taller 4K monitor:
+        // pre-DPI window area on mon_1x must strictly exceed area on mon_2x.
+        let (x3, y3, s3) = compute_drag_target_for_monitors(
+            1915.0,
+            1050.0,
+            2000.0,
+            400.0,
+            -85.0,
+            650.0,
+            Some((200.0, 440.0)),
+            2.0,
+            &mixed,
+        );
+        assert!((s3 - 1.0).abs() < 1e-6);
+        let a_on_1x = rect_intersection_area(
+            x3,
+            y3,
+            CANVAS_WIDTH * 2.0,
+            CANVAS_HEIGHT * 2.0,
+            mon_1x.x,
+            mon_1x.y,
+            mon_1x.width,
+            mon_1x.height,
+        );
+        let a_on_2x = rect_intersection_area(
+            x3,
+            y3,
+            CANVAS_WIDTH * 2.0,
+            CANVAS_HEIGHT * 2.0,
+            mon_2x.x,
+            mon_2x.y,
+            mon_2x.width,
+            mon_2x.height,
+        );
+        assert!(a_on_1x > a_on_2x);
+
+        // Single monitor: no vertical clamping when dragging mascot near top of screen.
+        let single = [mon_1x];
+        let (xs, ys, ss) = compute_drag_target_for_monitors(
+            500.0,
+            100.0,
+            300.0,
+            100.0,
+            0.0,
+            0.0,
+            Some((200.0, 440.0)),
+            1.0,
+            &single,
+        );
+        assert!((ss - 1.0).abs() < 1e-6);
+        assert!((xs - 300.0).abs() < 1e-6);
+        assert!((ys - (100.0 - 440.0)).abs() < 1e-6);
+
+        // Cursor outside all monitor rects falls back to win_scale.
+        let (_, _, s_out) = compute_drag_target_for_monitors(
+            -500.0,
+            -500.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            Some((200.0, 440.0)),
+            1.5,
+            &mixed,
+        );
+        assert!((s_out - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tray_pet_prefix_strips_only_single_prefix() {
+        assert_eq!(
+            "pet:pet:custom-whale"
+                .strip_prefix("pet:")
+                .unwrap_or("pet:pet:custom-whale"),
+            "pet:custom-whale"
+        );
+        assert_eq!(
+            "pet:whale-chan"
+                .strip_prefix("pet:")
+                .unwrap_or("pet:whale-chan"),
+            "whale-chan"
+        );
+    }
 }

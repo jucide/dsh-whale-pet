@@ -100,8 +100,8 @@ check('package.json declares dsh.bundle.patch', pkg?.dsh?.bundle?.patch === './c
 check('package.json declares dsh.client & ./client export', pkg?.exports?.['./client'] === './lib/client.js' && pkg?.dsh?.client?.platform === 'web')
 check('lib/client.js exists & calls uiWorkspace.openSession', existsSync(join(ROOT, 'lib', 'client.js')) && readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8').includes('openSession'))
 check('package.json declares icon assets/logo.svg', pkg?.icon === 'assets/logo.svg')
-check('package.json supports darwin/win32 (no linux) & arm64/x64 at v1.1.2',
-  pkg?.version === '1.1.2' &&
+check('package.json supports darwin/win32 (no linux) & arm64/x64 at v1.1.3',
+  pkg?.version === '1.1.3' &&
   Array.isArray(pkg?.os) && pkg.os.length === 2 &&
   pkg.os.includes('darwin') && pkg.os.includes('win32') && !pkg.os.includes('linux') &&
   Array.isArray(pkg?.cpu) && pkg.cpu.includes('arm64') && pkg.cpu.includes('x64') &&
@@ -517,7 +517,7 @@ check('Pet approval click resolves Cordis waterfall to allowed-once', aprRes.jso
 const sseRoute = registeredRoutes.find((r) => r.path === '/dsh-whale-pet/events')
 check('Registers same-origin SSE route /dsh-whale-pet/events on webServer', Boolean(sseRoute))
 if (sseRoute) {
-  const fakeReq = { method: 'GET', headers: {}, on() {} }
+  const fakeReq = { method: 'GET', headers: { host: '127.0.0.1:3000' }, on() {} }
   const fakeRes = {
     writableEnded: false,
     destroyed: false,
@@ -549,14 +549,14 @@ if (sseRoute) {
   const extraClients = []
   const closeHandlers = []
   for (let i = 0; i < 15; i++) {
-    const cReq = { method: 'GET', headers: {}, on(ev, fn) { if (ev === 'close') closeHandlers.push(fn) } }
+    const cReq = { method: 'GET', headers: { host: '127.0.0.1:3000' }, on(ev, fn) { if (ev === 'close') closeHandlers.push(fn) } }
     const cRes = { writableEnded: false, destroyed: false, writeHead() {}, write() {}, end() { this.writableEnded = true } }
     sseRoute.handler(cReq, cRes)
     extraClients.push(cRes)
   }
   let capStatus = 0
   sseRoute.handler(
-    { method: 'GET', headers: {}, on() {} },
+    { method: 'GET', headers: { host: '127.0.0.1:3000' }, on() {} },
     { writableEnded: false, destroyed: false, writeHead(code) { capStatus = code }, write() {}, end() { this.writableEnded = true } },
   )
   for (const fn of closeHandlers) fn()
@@ -1090,7 +1090,7 @@ process.exit(42);
       const evRoute = localRoutes.find((r) => r.path === '/dsh-whale-pet/events')
       if (evRoute) {
         evRoute.handler(
-          { method: 'GET', headers: {}, on() {} },
+          { method: 'GET', headers: { host: '127.0.0.1:3000' }, on() {} },
           { writableEnded: false, destroyed: false, writeHead() {}, write(c) { localSseFrames.push(String(c)) }, end() { this.writableEnded = true } },
         )
       }
@@ -1183,7 +1183,7 @@ process.exit(42);
       if (evRoute) {
         const replayFrames = []
         evRoute.handler(
-          { method: 'GET', headers: {}, on() {} },
+          { method: 'GET', headers: { host: '127.0.0.1:3000' }, on() {} },
           { writableEnded: false, destroyed: false, writeHead() {}, write(c) { replayFrames.push(String(c)) }, end() { this.writableEnded = true } },
         )
         check('New SSE client immediately receives replayed current pet-status frame',
@@ -1220,7 +1220,7 @@ setInterval(() => {}, 10000);
       if (req.url === `/v${testVer}/SHA256SUMS.txt`) {
         sumsRequests++
         if (!serveOk) {
-          res.writeHead(503)
+          res.writeHead(500)
           res.end('temporarily unavailable')
           return
         }
@@ -1233,7 +1233,7 @@ setInterval(() => {}, 10000);
         res.end(mockExe)
         return
       }
-      res.writeHead(503)
+      res.writeHead(500)
       res.end('unavailable')
     })
     await new Promise((r) => retryAssetSrv.listen(0, '127.0.0.1', r))
@@ -1543,6 +1543,806 @@ console.log('\n== 7. In-DSH Toast (lib/client.js), Windows Hide Flags & Docs =='
       Boolean(retryBtn) && Boolean(closeBtn) &&
       retryFetchOk && autoRemovedOk && dismissedOk && mountedBeforeDispose && cleanedOnDispose,
       `dl=${downloadingToastOk}, retry=${retryFetchOk}, autoRm=${autoRemovedOk}, dismiss=${dismissedOk}, dispose=${cleanedOnDispose}`)
+  }
+}
+
+console.log('\n== 8. Track 3 Regression Tests (11 Confirmed Bugs) ==')
+{
+  const regBridgePort = await getFreePort()
+  const regPushes = []
+  const regPetSrv = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      try { regPushes.push(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch {}
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+  })
+  await new Promise((r) => regPetSrv.listen(0, '127.0.0.1', r))
+  const regPushPort = regPetSrv.address().port
+
+  const regListeners = new Map()
+  const regDisposers = []
+  const regRoutes = []
+  let regListItems = [
+    {
+      sessionId: 'parent-1',
+      updatedAt: Date.now() - 2000,
+      running: true,
+      blank: false,
+      projections: { values: { title: '主任务' } },
+    },
+    {
+      sessionId: 'child-1',
+      parentSessionId: 'parent-1',
+      origin: 'subagent',
+      updatedAt: Date.now() - 1000,
+      running: true,
+      blank: false,
+    },
+    {
+      sessionId: 'sess-blank',
+      updatedAt: Date.now() - 1000,
+      running: false,
+      blank: true,
+    },
+  ]
+  let regCreateReturn = { sessionId: 'created-ok' }
+  let regPromptCalls = 0
+  let regListHook = null
+
+  const regController = {
+    async list(signal) {
+      signal?.throwIfAborted?.()
+      if (typeof regListHook === 'function') {
+        return await regListHook()
+      }
+      return regListItems
+    },
+    async create() {
+      return regCreateReturn
+    },
+    async prompt() {
+      regPromptCalls++
+      return { accepted: true }
+    },
+  }
+  const regWs = {
+    register(r) {
+      regRoutes.push(r)
+      return () => {
+        const i = regRoutes.indexOf(r)
+        if (i >= 0) regRoutes.splice(i, 1)
+      }
+    },
+  }
+  const regCtx = {
+    logger: { info() {}, warn() {}, error() {} },
+    get(k) {
+      if (k === 'sessionController') return regController
+      if (k === 'webServer') return regWs
+      return undefined
+    },
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps.includes('sessionController')) {
+        cb({
+          sessionController: regController,
+          effect(fn) { const d = fn(); if (typeof d === 'function') regDisposers.push(d) },
+        })
+      }
+      if (Array.isArray(deps) && deps.includes('webServer')) {
+        cb({
+          webServer: regWs,
+          effect(fn) { const d = fn(); if (typeof d === 'function') regDisposers.push(d) },
+        })
+      }
+    },
+    on(ev, fn) {
+      if (!regListeners.has(ev)) regListeners.set(ev, [])
+      regListeners.get(ev).push(fn)
+    },
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') regDisposers.push(d)
+    },
+  }
+  const emitReg = (ev, ...args) => {
+    for (const fn of regListeners.get(ev) || []) fn(...args)
+  }
+
+  plugin.apply(regCtx, {
+    _platform: TEST_HOST_PLATFORM,
+    _arch: TEST_HOST_ARCH,
+    port: regBridgePort,
+    petPushPort: regPushPort,
+    authToken: TEST_AUTH_TOKEN,
+    autoLaunchNative: false,
+  })
+  await new Promise((r) => setTimeout(r, 120))
+  const regApprovalFn = (regListeners.get('approval/request') || [])[0]
+
+  try {
+    // Bug 1a: approval/decided must NOT hijack native DSH UI approval decision or abort downstreamAc
+    {
+      const execAc = new AbortController()
+      const reqObj = {
+        requestId: 'apr-bug1-native',
+        agent: { id: 'parent-1' },
+        toolName: 'bash',
+        reason: '原生审批不被劫持测试',
+        signal: execAc.signal,
+      }
+      let downstreamAborted = false
+      const dshNativeNext = () => new Promise((resolve) => {
+        reqObj.signal?.addEventListener?.('abort', () => { downstreamAborted = true }, { once: true })
+        setTimeout(() => resolve('allowed-always'), 70)
+      })
+      const aprPromise = regApprovalFn(reqObj, dshNativeNext)
+      await new Promise((r) => setTimeout(r, 15))
+      // Native DSH emits approval/decided BEFORE next() resolves (without outcome field or with hint)
+      emitReg('session/event', { id: 'parent-1', header: { meta: {} } }, {
+        type: 'approval/decided',
+        data: { requestId: 'apr-bug1-native', decision: 'allow' },
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      const midState = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const cardDismissedEarly = !midState.json.pendingApprovals.some((a) => a.id === 'apr-bug1-native')
+      const finalOutcome = await aprPromise
+      check('Bug 1a: approval/decided dismisses pet card without hijacking native DSH decision or aborting downstream',
+        cardDismissedEarly && finalOutcome === 'allowed-always' && downstreamAborted === false,
+        `dismissed=${cardDismissedEarly}, outcome=${finalOutcome}, downstreamAborted=${downstreamAborted}`)
+    }
+
+    // Bug 1b: child subagent approval/decided must dismiss pet card (handled BEFORE isChildSubagentSession early return)
+    {
+      const childReq = Object.freeze({
+        requestId: 'apr-bug1-child',
+        agent: { id: 'child-1', session: { id: 'child-1', header: { meta: { parentSession: 'parent-1' } } } },
+        toolName: 'bash',
+        reason: '子任务原生审批取消测试',
+      })
+      const childAprPromise = regApprovalFn(childReq, () => new Promise(() => {}))
+      await new Promise((r) => setTimeout(r, 20))
+      const beforeChildDecide = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const hadChildCard = beforeChildDecide.json.pendingApprovals.some((a) => a.id === 'apr-bug1-child')
+      emitReg('session/event', { id: 'child-1', header: { meta: { parentSession: 'parent-1' } } }, {
+        type: 'approval/decided',
+        data: { requestId: 'apr-bug1-child', outcome: 'allowed-once' },
+      })
+      const childResolved = await Promise.race([
+        childAprPromise,
+        new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 80)),
+      ])
+      const afterChildDecide = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const childCardGone = !afterChildDecide.json.pendingApprovals.some((a) => a.id === 'apr-bug1-child')
+      if (!childCardGone) {
+        // Clean up leaked card so subsequent regression tests stay isolated
+        await httpJson(regBridgePort, 'POST', '/api/approval', { id: 'apr-bug1-child', decision: 'cancel' }, AUTH_HDR)
+        await childAprPromise.catch(() => {})
+      }
+      check('Bug 1b: child subagent approval/decided dismisses pet card & resolves pet-only approval',
+        hadChildCard && childCardGone && childResolved === 'allowed-once',
+        `had=${hadChildCard}, gone=${childCardGone}, resolved=${childResolved}`)
+    }
+
+    // Bug 2: approval/request keeps pet card alive when downstream next() resolves immediately to undefined or null
+    {
+      const reqUndef = {
+        requestId: 'apr-bug2-undef',
+        agent: { id: 'parent-1' },
+        toolName: 'bash',
+        reason: 'downstream undefined fallback',
+      }
+      const pUndef = regApprovalFn(reqUndef, async () => undefined)
+      await new Promise((r) => setTimeout(r, 40))
+      const stUndef = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const aliveUndef = stUndef.json.pendingApprovals.some((a) => a.id === 'apr-bug2-undef')
+      let outcomeUndef = null
+      if (aliveUndef) {
+        await httpJson(regBridgePort, 'POST', '/api/approval', { id: 'apr-bug2-undef', decision: 'allow' }, AUTH_HDR)
+      }
+      outcomeUndef = await pUndef
+
+      const reqNull = {
+        requestId: 'apr-bug2-null',
+        agent: { id: 'parent-1' },
+        toolName: 'bash',
+        reason: 'downstream null fallback',
+      }
+      const pNull = regApprovalFn(reqNull, async () => null)
+      await new Promise((r) => setTimeout(r, 40))
+      const stNull = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const aliveNull = stNull.json.pendingApprovals.some((a) => a.id === 'apr-bug2-null')
+      let outcomeNull = null
+      if (aliveNull) {
+        await httpJson(regBridgePort, 'POST', '/api/approval', { id: 'apr-bug2-null', decision: 'deny' }, AUTH_HDR)
+      }
+      outcomeNull = await pNull
+
+      check('Bug 2: next() returning undefined/null keeps pet card alive and awaits pet decision',
+        aliveUndef && outcomeUndef === 'allowed-once' && aliveNull && outcomeNull === 'rejected',
+        `undef=(alive:${aliveUndef},out:${outcomeUndef}), null=(alive:${aliveNull},out:${outcomeNull})`)
+    }
+
+    // Bug 3a & 3b: inherited getter-only signal & Proxy TypeError on request.signal = ... fall back cleanly without throwing/leaking
+    {
+      const acGetter = new AbortController()
+      const getterProto = { get signal() { return acGetter.signal } }
+      const reqGetter = Object.assign(Object.create(getterProto), {
+        requestId: 'apr-bug3-getter',
+        agent: { id: 'parent-1' },
+        toolName: 'bash',
+        reason: 'inherited getter signal',
+      })
+      let getterNextCalled = false
+      let getterThrew = false
+      let getterOutcome = null
+      let getterLeakedOnThrow = false
+      try {
+        const pGetter = regApprovalFn(reqGetter, () => {
+          getterNextCalled = true
+          return new Promise(() => {})
+        })
+        pGetter.catch(() => { getterThrew = true })
+        await new Promise((r) => setTimeout(r, 25))
+        if (getterThrew) {
+          const stLeaked = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+          getterLeakedOnThrow = stLeaked.json.pendingApprovals.some((a) => a.id === 'apr-bug3-getter')
+        }
+        await httpJson(regBridgePort, 'POST', '/api/approval', { id: 'apr-bug3-getter', decision: 'allow' }, AUTH_HDR)
+        getterOutcome = await pGetter
+      } catch {
+        getterThrew = true
+      }
+      const stAfterGetter = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const getterLeaked = getterLeakedOnThrow || stAfterGetter.json.pendingApprovals.some((a) => a.id === 'apr-bug3-getter')
+      check('Bug 3a: inherited getter-only signal falls back to pet-only without TypeError or leak',
+        !getterThrew && !getterNextCalled && getterOutcome === 'allowed-once' && !getterLeaked,
+        `threw=${getterThrew}, nextCalled=${getterNextCalled}, outcome=${getterOutcome}, leaked=${getterLeaked}`)
+
+      const acProxy = new AbortController()
+      const proxyReq = new Proxy(
+        {
+          requestId: 'apr-bug3-proxy',
+          agent: { id: 'parent-1' },
+          toolName: 'bash',
+          reason: 'proxy signal set reject',
+          signal: acProxy.signal,
+        },
+        {
+          set(target, prop, value) {
+            if (prop === 'signal') return false
+            target[prop] = value
+            return true
+          },
+        },
+      )
+      let proxyNextCalled = false
+      let proxyThrew = false
+      let proxyOutcome = null
+      let proxyLeakedOnThrow = false
+      try {
+        const pProxy = regApprovalFn(proxyReq, () => {
+          proxyNextCalled = true
+          return new Promise(() => {})
+        })
+        pProxy.catch(() => { proxyThrew = true })
+        await new Promise((r) => setTimeout(r, 25))
+        if (proxyThrew) {
+          const stLeaked = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+          proxyLeakedOnThrow = stLeaked.json.pendingApprovals.some((a) => a.id === 'apr-bug3-proxy')
+        }
+        await httpJson(regBridgePort, 'POST', '/api/approval', { id: 'apr-bug3-proxy', decision: 'allow' }, AUTH_HDR)
+        proxyOutcome = await pProxy
+      } catch {
+        proxyThrew = true
+      }
+      const stAfterProxy = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const proxyLeaked = proxyLeakedOnThrow || stAfterProxy.json.pendingApprovals.some((a) => a.id === 'apr-bug3-proxy')
+      check('Bug 3b: TypeError assigning request.signal falls back to pet-only inside try/finally without leaking',
+        !proxyThrew && !proxyNextCalled && proxyOutcome === 'allowed-once' && !proxyLeaked,
+        `threw=${proxyThrew}, nextCalled=${proxyNextCalled}, outcome=${proxyOutcome}, leaked=${proxyLeaked}`)
+    }
+
+    // Bug 4: Parent waiting on children transitions immediately to review when last child finishes & emits review escalation
+    {
+      regPushes.length = 0
+      // Parent starts own turn -> lastLiveEventAt = now
+      emitReg('session/event', { id: 'parent-1', header: { meta: {} } }, { type: 'turn/start', data: {} })
+      // Parent ends own turn while child-1 is still running
+      emitReg('session/event', { id: 'parent-1', header: { meta: {} } }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      await new Promise((r) => setTimeout(r, 30))
+      const stWaitingChildren = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const pHolding = stWaitingChildren.json.sessions.find((s) => s.id === 'parent-1')
+
+      // Now both parent and last child are finished in controller.list(), and child emits turn/end
+      regListItems = [
+        {
+          sessionId: 'parent-1',
+          updatedAt: Date.now(),
+          running: false,
+          blank: false,
+          projections: { values: { title: '主任务' } },
+        },
+        {
+          sessionId: 'child-1',
+          parentSessionId: 'parent-1',
+          origin: 'subagent',
+          updatedAt: Date.now(),
+          running: false,
+          blank: false,
+        },
+        {
+          sessionId: 'sess-blank',
+          updatedAt: Date.now(),
+          running: false,
+          blank: true,
+        },
+      ]
+      regPushes.length = 0
+      emitReg('session/event', { id: 'child-1', header: { meta: { parentSession: 'parent-1' } } }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      await new Promise((r) => setTimeout(r, 350))
+      const stAfterChildren = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const pDone = stAfterChildren.json.sessions.find((s) => s.id === 'parent-1')
+      const gotReviewEsc = regPushes.some((p) => p.escalation?.status === 'review' && p.escalation?.sessionId === 'parent-1')
+      const noInternalField = pDone && !('waitingOnChildren' in pDone)
+      check('Bug 4: Parent held for children flips immediately to review on last child exit and emits review escalation',
+        pHolding?.status === 'running' &&
+        pDone?.status === 'review' &&
+        pDone?.subtitle === '任务已完成 · 点击查看' &&
+        gotReviewEsc &&
+        noInternalField,
+        `holding=${pHolding?.status}, done=${pDone?.status}/${pDone?.subtitle}, reviewEsc=${gotReviewEsc}`)
+    }
+
+    // Bug 7: syncSessionsFromController preserves live sessions with active pendingApprovals even if item.blank or unindexed
+    {
+      const acUnindexed = new AbortController()
+      const acBlank = new AbortController()
+      const pUnindexed = regApprovalFn(
+        { requestId: 'apr-bug7-unindexed', agent: { id: 'sess-unindexed' }, toolName: 'bash', reason: 'unindexed apr', signal: acUnindexed.signal },
+        () => new Promise(() => {}),
+      )
+      const pBlank = regApprovalFn(
+        { requestId: 'apr-bug7-blank', agent: { id: 'sess-blank' }, toolName: 'bash', reason: 'blank apr', signal: acBlank.signal },
+        () => new Promise(() => {}),
+      )
+      await new Promise((r) => setTimeout(r, 20))
+      // Trigger syncSessionsFromController via session/disposed event + wait >250ms debounce
+      emitReg('session/disposed', { id: 'unrelated-sess', header: { meta: {} } })
+      await new Promise((r) => setTimeout(r, 330))
+      const stBug7 = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const keptUnindexed = stBug7.json.sessions.some((s) => s.id === 'sess-unindexed' && s.status === 'waiting')
+      const keptBlank = stBug7.json.sessions.some((s) => s.id === 'sess-blank' && s.status === 'waiting')
+      acUnindexed.abort()
+      acBlank.abort()
+      await Promise.allSettled([pUnindexed, pBlank])
+      check('Bug 7: syncSessionsFromController preserves sessions with active pendingApprovals even when unindexed or blank',
+        keptUnindexed && keptBlank,
+        `unindexed=${keptUnindexed}, blank=${keptBlank}`)
+    }
+
+    // Bug 6: parentByChildId prunes stale entries and caps size at 512 during sync
+    {
+      // Record stale child pointing to deleted parent not in controller.list()
+      emitReg('session/event', { id: 'stale-child', header: { meta: { parentSession: 'deleted-parent' } } }, { type: 'turn/start', data: {} })
+      // Record 520 children pointing to live parent-1
+      for (let i = 0; i < 520; i++) {
+        emitReg('session/event', { id: `cap-child-${i}`, header: { meta: { parentSession: 'parent-1' } } }, { type: 'turn/start', data: {} })
+      }
+      // Trigger sync to prune stale & cap to 512
+      emitReg('session/disposed', { id: 'trigger-prune', header: { meta: {} } })
+      await new Promise((r) => setTimeout(r, 330))
+
+      const probeResolvedParent = async (childId) => {
+        const ac = new AbortController()
+        const req = Object.freeze({
+          requestId: `probe-${childId}`,
+          agent: { id: childId },
+          toolName: 'bash',
+          reason: 'probe',
+          signal: ac.signal,
+        })
+        const p = regApprovalFn(req, () => new Promise(() => {}))
+        await new Promise((r) => setTimeout(r, 15))
+        const st = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+        const card = st.json.pendingApprovals.find((a) => a.id === `probe-${childId}`)
+        ac.abort()
+        await p.catch(() => {})
+        return card?.conversationId
+      }
+
+      const staleResolved = await probeResolvedParent('stale-child')
+      const oldestResolved = await probeResolvedParent('cap-child-0')
+      const newestResolved = await probeResolvedParent('cap-child-519')
+      check('Bug 6: parentByChildId prunes stale child->deletedParent and evicts oldest entries above 512 cap',
+        staleResolved === 'stale-child' && oldestResolved === 'cap-child-0' && newestResolved === 'parent-1',
+        `stale=${staleResolved}, oldest=${oldestResolved}, newest=${newestResolved}`)
+    }
+
+    // Bug 8: handleQuickChat validates non-empty string sessionId before String(...)
+    {
+      regPromptCalls = 0
+      regCreateReturn = { sessionId: null }
+      const rNull = await httpJson(regBridgePort, 'POST', '/api/quick-chat', { prompt: 'hello null id' }, AUTH_HDR)
+      regCreateReturn = { sessionId: {} }
+      const rObj = await httpJson(regBridgePort, 'POST', '/api/quick-chat', { prompt: 'hello obj id' }, AUTH_HDR)
+      regCreateReturn = { sessionId: '   ' }
+      const rEmpty = await httpJson(regBridgePort, 'POST', '/api/quick-chat', { prompt: 'hello empty id' }, AUTH_HDR)
+      const stBug8 = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const bogusSessions = stBug8.json.sessions.filter((s) => s.id === 'null' || s.id === 'undefined' || s.id === '[object Object]' || s.id.trim() === '')
+      check('Bug 8a: handleQuickChat rejects null/object/empty sessionId from sessionController.create',
+        rNull.status === 400 && rNull.json.ok === false &&
+        rObj.status === 400 && rObj.json.ok === false &&
+        rEmpty.status === 400 && rEmpty.json.ok === false &&
+        regPromptCalls === 0 && bogusSessions.length === 0,
+        `statuses=${rNull.status}/${rObj.status}/${rEmpty.status}, prompts=${regPromptCalls}, bogus=${bogusSessions.length}`)
+
+      // Bug 8b: fallback agents.create path also validates non-empty string agent.id
+      const agPort = await getFreePort()
+      const agDisposers = []
+      let agFollowups = 0
+      const mockAgents = {
+        async create() {
+          return { agent: { id: undefined, followup() { agFollowups++ } } }
+        },
+      }
+      plugin.apply(
+        {
+          logger: { info() {}, warn() {}, error() {} },
+          get(k) { return k === 'agents' ? mockAgents : undefined },
+          inject(deps, cb) {
+            if (Array.isArray(deps) && deps.includes('agents')) {
+              cb({ agents: mockAgents, effect(fn) { const d = fn(); if (typeof d === 'function') agDisposers.push(d) } })
+            }
+          },
+          on() {},
+          effect(fn) { const d = fn(); if (typeof d === 'function') agDisposers.push(d) },
+        },
+        {
+          _platform: TEST_HOST_PLATFORM,
+          _arch: TEST_HOST_ARCH,
+          port: agPort,
+          petPushPort: regPushPort,
+          authToken: TEST_AUTH_TOKEN,
+          autoLaunchNative: false,
+        },
+      )
+      await new Promise((r) => setTimeout(r, 80))
+      const rAg = await httpJson(agPort, 'POST', '/api/quick-chat', { prompt: 'agents bad id' }, AUTH_HDR)
+      const stAg = await httpJson(agPort, 'GET', '/api/state', null, AUTH_HDR)
+      const agBogus = stAg.json.sessions.filter((s) => s.id === 'undefined' || s.id === 'null')
+      for (const d of agDisposers) try { d() } catch {}
+      check('Bug 8b: handleQuickChat agents.create fallback rejects undefined/empty agent.id',
+        rAg.status === 400 && rAg.json.ok === false && agFollowups === 0 && agBogus.length === 0,
+        `status=${rAg.status}, followups=${agFollowups}, bogus=${agBogus.length}`)
+    }
+
+    // Bug 9: turn/end (reason.kind === 'error') preserves agent/error subtitle & avoids duplicate failed escalation
+    {
+      emitReg('session/event', { id: 'parent-1', header: { meta: {} } }, { type: 'turn/start', data: {} })
+      await new Promise((r) => setTimeout(r, 20))
+      regPushes.length = 0
+      emitReg('agent/error', { agent: { id: 'parent-1', session: { header: { meta: {} } } }, error: new Error('Upstream 429 rate limit') })
+      await new Promise((r) => setTimeout(r, 20))
+      emitReg('session/event', { id: 'parent-1', header: { meta: {} } }, { type: 'turn/end', data: { reason: { kind: 'error' } } })
+      await new Promise((r) => setTimeout(r, 70))
+      const stBug9 = await httpJson(regBridgePort, 'GET', '/api/state', null, AUTH_HDR)
+      const failedSess = stBug9.json.sessions.find((s) => s.id === 'parent-1')
+      const failedEscalations = regPushes.filter((p) => p.escalation?.status === 'failed' && p.escalation?.sessionId === 'parent-1')
+      check('Bug 9: turn/end error preserves agent/error subtitle and avoids duplicate failed escalation',
+        failedSess?.status === 'failed' &&
+        failedSess?.subtitle?.includes('Upstream 429 rate limit') &&
+        failedEscalations.length === 1,
+        `subtitle=${failedSess?.subtitle}, failedEscalations=${failedEscalations.length}`)
+    }
+
+    // Bug 10a: isSameOriginBrowserRequest hardening (missing/empty Host, non-http(s) Origin, default port normalization)
+    {
+      const stRoute = regRoutes.find((r) => r.path === '/dsh-whale-pet/status')
+      const runStatusReq = (headers) => {
+        let code = 0
+        stRoute?.handler(
+          { method: 'GET', headers },
+          { writeHead(c) { code = c }, end() {} },
+        )
+        return code
+      }
+      const noHost = runStatusReq({})
+      const emptyHost = runStatusReq({ host: '   ' })
+      const ftpOrigin = runStatusReq({ host: '127.0.0.1:3000', origin: 'ftp://127.0.0.1:3000' })
+      const httpDefaultPort = runStatusReq({ host: '127.0.0.1:80', origin: 'http://127.0.0.1' })
+      const httpsDefaultPort = runStatusReq({ host: 'localhost', origin: 'https://localhost:443' })
+      const wrongDefaultPort = runStatusReq({ host: 'localhost', origin: 'http://localhost:443' })
+      check('Bug 10a: isSameOriginBrowserRequest rejects missing/empty Host & non-http(s) Origin, and normalizes :80/:443 default ports',
+        noHost === 403 && emptyHost === 403 && ftpOrigin === 403 &&
+        httpDefaultPort === 200 && httpsDefaultPort === 200 && wrongDefaultPort === 403,
+        `noHost=${noHost}, emptyHost=${emptyHost}, ftp=${ftpOrigin}, http80=${httpDefaultPort}, https443=${httpsDefaultPort}, wrongPort=${wrongDefaultPort}`)
+    }
+
+    // Bug 10b: unsupported-platform retry requires explicit trigger & unsupClients prunes ended SSE clients
+    {
+      const uRoutes = []
+      const uDisposers = []
+      const uWs = { register(r) { uRoutes.push(r); return () => {} } }
+      plugin.apply(
+        {
+          logger: { info() {}, warn() {}, error() {} },
+          on() {},
+          inject(deps, cb) {
+            if (Array.isArray(deps) && deps.includes('webServer')) {
+              cb({ webServer: uWs, effect(fn) { const d = fn(); if (typeof d === 'function') uDisposers.push(d) } })
+            }
+          },
+          effect() {},
+        },
+        { _platform: 'darwin', _arch: 'x64' },
+      )
+      const uRetry = uRoutes.find((r) => r.path === '/dsh-whale-pet/retry')
+      const uEvents = uRoutes.find((r) => r.path === '/dsh-whale-pet/events')
+      let uRetryHeaderless = 0
+      uRetry?.handler(
+        { method: 'POST', headers: { host: '127.0.0.1:3000' } },
+        { writeHead(c) { uRetryHeaderless = c }, end() {} },
+      )
+      // Fill 16 ended clients (without triggering close event) then try 17th
+      for (let i = 0; i < 16; i++) {
+        const resObj = { writableEnded: false, destroyed: false, writeHead() {}, write() {}, end() { this.writableEnded = true } }
+        uEvents?.handler({ method: 'GET', headers: { host: '127.0.0.1:3000' } }, resObj)
+        resObj.writableEnded = true
+      }
+      let uEvents17 = 0
+      uEvents?.handler(
+        { method: 'GET', headers: { host: '127.0.0.1:3000' } },
+        { writableEnded: false, destroyed: false, writeHead(c) { uEvents17 = c }, write() {}, end() { this.writableEnded = true } },
+      )
+      for (const d of uDisposers) d()
+      check('Bug 10b: unsupported-platform retry enforces explicit trigger (403) and events route prunes closed unsupClients (200)',
+        uRetryHeaderless === 403 && uEvents17 === 200,
+        `retryHeaderless=${uRetryHeaderless}, events17=${uEvents17}`)
+    }
+  } finally {
+    for (const d of regDisposers) try { d() } catch {}
+    regPetSrv.closeAllConnections?.()
+    await new Promise((r) => regPetSrv.close(() => r()))
+  }
+
+  // Bug 5: Concurrent syncSessionsFromController triggers trailing resync + skips state mutation if disposed mid-await
+  {
+    const b5Port = await getFreePort()
+    const b5PushSrv = http.createServer((req, res) => {
+      req.resume()
+      res.writeHead(200)
+      res.end('{"ok":true}')
+    })
+    await new Promise((r) => b5PushSrv.listen(0, '127.0.0.1', r))
+    const b5PushPort = b5PushSrv.address().port
+    let listCallCount = 0
+    let releaseFirstList = null
+    let injectWorkspaceRegistryCb = null
+    const b5Disposers = []
+    const b5Controller = {
+      async list() {
+        listCallCount++
+        if (listCallCount === 1) {
+          return await new Promise((resolve) => {
+            releaseFirstList = () => resolve([
+              { sessionId: 'sync-a', updatedAt: Date.now(), running: false, blank: false, projections: { values: { title: 'A' } } },
+            ])
+          })
+        }
+        return [
+          { sessionId: 'sync-a', updatedAt: Date.now(), running: false, blank: false, projections: { values: { title: 'A' } } },
+          { sessionId: 'sync-b', updatedAt: Date.now(), running: false, blank: false, projections: { values: { title: 'B' } } },
+        ]
+      },
+    }
+    const b5Ctx = {
+      logger: { info() {}, warn() {}, error() {} },
+      get(k) { return k === 'sessionController' ? b5Controller : undefined },
+      inject(deps, cb) {
+        if (Array.isArray(deps) && deps.includes('sessionController')) {
+          cb({ sessionController: b5Controller, effect(fn) { const d = fn(); if (typeof d === 'function') b5Disposers.push(d) } })
+        }
+        if (Array.isArray(deps) && deps.includes('workspaceRegistry')) {
+          injectWorkspaceRegistryCb = () => cb({ workspaceRegistry: { archivedSessionIds: [] }, effect(fn) { const d = fn(); if (typeof d === 'function') b5Disposers.push(d) } })
+        }
+      },
+      on() {},
+      effect(fn) { const d = fn(); if (typeof d === 'function') b5Disposers.push(d) },
+    }
+    plugin.apply(b5Ctx, {
+      _platform: TEST_HOST_PLATFORM,
+      _arch: TEST_HOST_ARCH,
+      port: b5Port,
+      petPushPort: b5PushPort,
+      authToken: TEST_AUTH_TOKEN,
+      autoLaunchNative: false,
+    })
+    await new Promise((r) => setTimeout(r, 80))
+    // Call #1 is currently in-flight; invoke a concurrent sync via workspaceRegistry mount
+    injectWorkspaceRegistryCb?.()
+    await new Promise((r) => setTimeout(r, 20))
+    // Release call #1 -> trailing resync (call #2) must fire automatically!
+    releaseFirstList?.()
+    await new Promise((r) => setTimeout(r, 100))
+    const stB5 = await httpJson(b5Port, 'GET', '/api/state', null, AUTH_HDR)
+    const hasSyncB = stB5.json.sessions.some((s) => s.id === 'sync-b')
+    for (const d of b5Disposers) try { d() } catch {}
+    b5PushSrv.closeAllConnections?.()
+    await new Promise((r) => b5PushSrv.close(() => r()))
+    check('Bug 5a: Concurrent syncSessionsFromController triggers trailing resync instead of dropping update',
+      listCallCount >= 2 && hasSyncB,
+      `calls=${listCallCount}, hasSyncB=${hasSyncB}`)
+
+    // Bug 5b: Disposed mid-await in controller.list() exits immediately without processing items or scheduling trailing resync
+    const b5bPort = await getFreePort()
+    let pushesAfterDispose = 0
+    let disposedNow = false
+    let postDisposeItemTouched = false
+    let b5bListCalls = 0
+    const b5bPushSrv = http.createServer((req, res) => {
+      req.resume()
+      if (disposedNow) pushesAfterDispose++
+      res.writeHead(200)
+      res.end('{"ok":true}')
+    })
+    await new Promise((r) => b5bPushSrv.listen(0, '127.0.0.1', r))
+    const b5bPushPort = b5bPushSrv.address().port
+    let releaseDisposedList = null
+    let b5bTriggerWr = null
+    const b5bDisposers = []
+    const b5bController = {
+      async list() {
+        b5bListCalls++
+        return await new Promise((resolve) => {
+          releaseDisposedList = () => resolve([
+            {
+              get sessionId() {
+                if (disposedNow) postDisposeItemTouched = true
+                return 'ghost-after-dispose'
+              },
+              updatedAt: Date.now(),
+              running: false,
+              blank: false,
+            },
+          ])
+        })
+      },
+    }
+    plugin.apply(
+      {
+        logger: { info() {}, warn() {}, error() {} },
+        get(k) { return k === 'sessionController' ? b5bController : undefined },
+        inject(deps, cb) {
+          if (Array.isArray(deps) && deps.includes('sessionController')) {
+            cb({ sessionController: b5bController, effect(fn) { const d = fn(); if (typeof d === 'function') b5bDisposers.push(d) } })
+          }
+          if (Array.isArray(deps) && deps.includes('workspaceRegistry')) {
+            b5bTriggerWr = () => cb({ workspaceRegistry: { archivedSessionIds: [] }, effect(fn) { const d = fn(); if (typeof d === 'function') b5bDisposers.push(d) } })
+          }
+        },
+        on() {},
+        effect(fn) { const d = fn(); if (typeof d === 'function') b5bDisposers.push(d) },
+      },
+      {
+        _platform: TEST_HOST_PLATFORM,
+        _arch: TEST_HOST_ARCH,
+        port: b5bPort,
+        petPushPort: b5bPushPort,
+        authToken: TEST_AUTH_TOKEN,
+        autoLaunchNative: false,
+      },
+    )
+    await new Promise((r) => setTimeout(r, 60))
+    // Queue a trailing resync while call #1 is in flight, then dispose before call #1 settles
+    b5bTriggerWr?.()
+    for (const d of b5bDisposers) try { d() } catch {}
+    disposedNow = true
+    let listPostDisposeThrew = false
+    try {
+      releaseDisposedList?.()
+      await new Promise((r) => setTimeout(r, 100))
+    } catch {
+      listPostDisposeThrew = true
+    }
+    b5bPushSrv.closeAllConnections?.()
+    await new Promise((r) => b5bPushSrv.close(() => r()))
+    check('Bug 5b: syncSessionsFromController aborts immediately if disposed mid-await (no item processing, no trailing resync)',
+      !listPostDisposeThrew && !postDisposeItemTouched && b5bListCalls === 1 && pushesAfterDispose === 0,
+      `threw=${listPostDisposeThrew}, itemTouched=${postDisposeItemTouched}, calls=${b5bListCalls}, pushesAfterDispose=${pushesAfterDispose}`)
+  }
+
+  // Bug 11: lib/client.js retry button recovers when fetch missing, ok:false, not triggered/inFlight, and renders data.status
+  {
+    const clientSrc = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+    const runClientRetryCase = async (fetchImpl) => {
+      const makeEl = (tag) => ({
+        tagName: tag.toUpperCase(),
+        style: {},
+        attrs: {},
+        children: [],
+        parentNode: null,
+        listeners: {},
+        textContent: '',
+        disabled: false,
+        setAttribute(k, v) { this.attrs[k] = String(v) },
+        getAttribute(k) { return this.attrs[k] ?? null },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+        remove() {
+          if (!this.parentNode) return
+          const i = this.parentNode.children.indexOf(this)
+          if (i >= 0) this.parentNode.children.splice(i, 1)
+          this.parentNode = null
+        },
+        addEventListener(ev, fn) {
+          if (!this.listeners[ev]) this.listeners[ev] = []
+          this.listeners[ev].push(fn)
+        },
+        click() {
+          for (const fn of this.listeners.click || []) fn({ preventDefault() {}, stopPropagation() {} })
+        },
+      })
+      const findButtons = (node) => {
+        const out = node.tagName === 'BUTTON' ? [node] : []
+        for (const c of node.children) out.push(...findButtons(c))
+        return out
+      }
+      const body = makeEl('body')
+      let lastEs = null
+      let loadedMod = null
+      const sandbox = {
+        window: { __ModuleLoader__: { load(entry) { loadedMod = entry.factory() } } },
+        document: { hidden: false, body, createElement: makeEl, addEventListener() {}, removeEventListener() {} },
+        EventSource: class FakeES { constructor(url) { this.url = url; lastEs = this } close() {} },
+        ...(fetchImpl !== undefined ? { fetch: fetchImpl } : {}),
+        setTimeout,
+        clearTimeout,
+        Promise,
+      }
+      vm.runInNewContext(clientSrc, sandbox)
+      const localDisposers = []
+      loadedMod.apply({
+        uiWorkspace: { openSession() {} },
+        effect(fn) { const d = fn(); if (typeof d === 'function') localDisposers.push(d) },
+      })
+      lastEs.onmessage({
+        data: JSON.stringify({
+          type: 'pet-status',
+          status: { phase: 'error', title: '启动失败', message: 'err', logPath: '/tmp/p.log', canRetry: true, updatedAt: 1 },
+        }),
+      })
+      const retryBtn = findButtons(body.children[0]).find((b) => b.textContent.includes('重试'))
+      retryBtn.click()
+      await new Promise((r) => setTimeout(r, 30))
+      const toastCount = body.children.length
+      for (const d of localDisposers) d()
+      return { disabled: retryBtn.disabled, text: retryBtn.textContent, toastCount }
+    }
+
+    const noFetchRes = await runClientRetryCase(undefined)
+    const okFalseRes = await runClientRetryCase(async () => ({ ok: true, status: 200, json: async () => ({ ok: false }) }))
+    const notTriggeredRes = await runClientRetryCase(async () => ({ ok: true, status: 200, json: async () => ({ ok: true, triggered: false, inFlight: false }) }))
+    const statusToastRes = await runClientRetryCase(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        triggered: false,
+        alreadyRunning: true,
+        status: { phase: 'running', title: '运行中', message: '', logPath: '/tmp/p.log', canRetry: false, updatedAt: 2 },
+      }),
+    }))
+    const inFlightRes = await runClientRetryCase(async () => ({ ok: true, status: 200, json: async () => ({ ok: true, triggered: false, inFlight: true }) }))
+
+    check('Bug 11: lib/client.js retry button recovers on missing fetch / ok:false / not triggered, and renders returned status',
+      noFetchRes.disabled === false && noFetchRes.text === '重试' &&
+      okFalseRes.disabled === false && okFalseRes.text === '重试' &&
+      notTriggeredRes.disabled === false && notTriggeredRes.text === '重试' &&
+      statusToastRes.toastCount === 0 &&
+      inFlightRes.disabled === true && inFlightRes.text === '重试中…',
+      `noFetch=${JSON.stringify(noFetchRes)}, okFalse=${JSON.stringify(okFalseRes)}, notTrig=${JSON.stringify(notTriggeredRes)}, statusToast=${JSON.stringify(statusToastRes)}, inFlight=${JSON.stringify(inFlightRes)}`)
   }
 }
 

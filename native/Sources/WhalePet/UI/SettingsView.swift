@@ -183,18 +183,27 @@ struct SettingsView: View {
                                 controller.triggerTransientAnimation(.idle, duration: 0.1)
                             }
                             StatePreviewChip("打招呼") {
+                                if !controller.isOverlayVisible {
+                                    controller.showOverlay(wave: false)
+                                }
+                                if controller.settings.stashedEdge != nil {
+                                    controller.unstashFromEdge()
+                                }
                                 controller.triggerTransientAnimation(.waving, duration: 2.0)
                             }
                             StatePreviewChip("执行中") {
+                                bridge.clearDemoApprovals()
                                 bridge.simulateState(.running, title: "正在分析代码仓库", subtitle: "正在阅读代码")
                             }
                             StatePreviewChip("模拟审核") {
                                 bridge.simulateApprovalRequest()
                             }
                             StatePreviewChip("已完成") {
+                                bridge.clearDemoApprovals()
                                 bridge.simulateState(.review, title: "构建与测试已通过", subtitle: "任务已完成 · 点击查看")
                             }
                             StatePreviewChip("报错") {
+                                bridge.clearDemoApprovals()
                                 bridge.simulateState(.failed, title: "命令执行失败", subtitle: "执行出错: Exit code 1")
                             }
                         }
@@ -215,10 +224,10 @@ struct SettingsView: View {
                 get: { petPendingDelete != nil },
                 set: { if !$0 { petPendingDelete = nil } }
             ),
-            titleVisibility: .visible
-        ) {
+            titleVisibility: .visible,
+            presenting: petPendingDelete
+        ) { target in
             Button("永久删除", role: .destructive) {
-                guard let target = petPendingDelete else { return }
                 petPendingDelete = nil
                 importMessage = nil
                 importError = nil
@@ -231,7 +240,7 @@ struct SettingsView: View {
             Button("取消", role: .cancel) {
                 petPendingDelete = nil
             }
-        } message: {
+        } message: { _ in
             Text("该皮肤文件将从本地图集目录中移除，无法恢复。")
         }
     }

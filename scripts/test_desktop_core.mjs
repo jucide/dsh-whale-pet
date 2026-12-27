@@ -851,3 +851,244 @@ test('SpriteSheetCache uses Image decode for built-in pets, avoids premature clo
     globalThis.OffscreenCanvas = prevOffscreenCanvas;
   }
 });
+
+// --- Custom canvasHeight propagation across physics.js helpers ---
+
+test('physics.js propagates custom canvasHeight across throw, stash, unstash, and default spawn', () => {
+  const s = normalizeSettings({ mascotWidthPx: 112 });
+  const customH = 420; // Smaller than CANVAS_HEIGHT (580)
+  const bounds420 = panelBoundsPhysical(monitor1x, s, true, customH);
+  const bounds580 = panelBoundsPhysical(monitor1x, s, true, CANVAS_HEIGHT);
+  assert.notEqual(bounds420.maxY, bounds580.maxY);
+
+  // 1. defaultSpawnOriginPhysical respects custom canvasHeight (and stays backwards compatible when omitted)
+  const scale15 = monitor15x.scaleFactor;
+  const anchor420 = mascotRectInCanvas(s, true, customH);
+  const spawn420 = defaultSpawnOriginPhysical(monitor15x, s, customH);
+  const expectedMascotLeft = monitor15x.workArea.x + monitor15x.workArea.width - (s.mascotWidthPx + 180) * scale15;
+  const expectedMascotTop =
+    monitor15x.workArea.y + monitor15x.workArea.height - (mascotHeightPx(s.mascotWidthPx) + 36) * scale15;
+  assert.equal(spawn420.x, expectedMascotLeft - anchor420.left * scale15);
+  assert.equal(spawn420.y, expectedMascotTop - anchor420.top * scale15);
+  assert.deepEqual(defaultSpawnOriginPhysical(monitor15x, s), defaultSpawnOriginPhysical(monitor15x, s, CANVAS_HEIGHT));
+
+  // 2. stepThrowPhysics bounces off custom canvasHeight bounds rather than 580px bounds
+  const throwStart = {
+    x: bounds420.minX + 100,
+    y: bounds420.maxY - 1, // 673 -> well past 580's maxY (514), right inside 420's maxY (674)
+    vx: 0,
+    vy: 800,
+    elapsed: 0,
+  };
+  const nextThrow = stepThrowPhysics(throwStart, 0.016, monitor1x, s, true, customH);
+  assert.equal(nextThrow.y, bounds420.maxY);
+  assert.ok(nextThrow.vy < 0, `expected bounce off custom maxY=${bounds420.maxY}, got vy=${nextThrow.vy}`);
+
+  // 3. stashedOriginPhysical clamps Y against custom canvasHeight bounds
+  const stashed420 = stashedOriginPhysical({ x: 0, y: 650 }, 'left', monitor1x, s, true, customH);
+  assert.equal(stashed420.y, 650);
+
+  // 4. checkEdgeStashPhysical uses custom canvasHeight for both seam Y check and stashed Y clamp
+  const outerLeft420 = { x: monitor1x.full.x - anchor420.left - 60, y: 650 };
+  const checked420 = checkEdgeStashPhysical(outerLeft420, monitor1x, s, true, [monitor1x, monitor15x], customH);
+  assert.equal(checked420?.edge, 'left');
+  assert.equal(checked420?.y, 650);
+
+  // Also verify seam vertical overlap uses custom canvasHeight mascotCenterY:
+  // On monitor15x (full.y=0..1620), monitor1x covers Y=0..1080.
+  // At y=500: with 580px anchor (top=396, h=122 -> center=457*1.5=685.5), mascotCenterY=1185.5 (> 1080, open).
+  // With 420px anchor (top=236, h=122 -> center=297*1.5=445.5), mascotCenterY=945.5 (<= 1080, interior seam -> null!).
+  const seamCheck420 = checkEdgeStashPhysical(
+    { x: monitor15x.full.x - anchor420.left * scale15 - 60 * scale15, y: 500 },
+    monitor15x,
+    s,
+    true,
+    [monitor1x, monitor15x],
+    customH,
+  );
+  assert.equal(seamCheck420, null);
+
+  // 5. unstashTargetPhysical clamps Y against custom canvasHeight bounds
+  const unstashed420 = unstashTargetPhysical({ x: stashed420.x, y: 650 }, 'left', monitor1x, s, true, customH);
+  assert.equal(unstashed420.y, 650);
+});
+
+// --- sound-synth.js synchronous gesture resume & retry behavior ---
+
+function createMockWindowForAudio(FakeAudioContext) {
+  const listeners = new Map();
+  const win = {
+    AudioContext: FakeAudioContext,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of Array.from(listeners.get(type) || [])) {
+        fn();
+      }
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size || 0;
+    },
+  };
+  return win;
+}
+
+test('sound-synth.js invokes ctx.resume() synchronously on gesture and retries until running', async () => {
+  const prevWindow = globalThis.window;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const pendingTimers = new Set();
+
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = prevSetTimeout(() => {
+      pendingTimers.delete(id);
+      fn(...args);
+    }, ms);
+    pendingTimers.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    pendingTimers.delete(id);
+    return prevClearTimeout(id);
+  };
+
+  try {
+    // Case A: First gesture fails resume -> called synchronously, listeners stay attached, second gesture succeeds & detaches.
+    let resumeCalls = 0;
+    let shouldSucceed = false;
+    let oscStarted = 0;
+    let createdCtx = null;
+
+    class RetryAudioContext {
+      constructor() {
+        this.state = 'suspended';
+        this.currentTime = 0;
+        this.destination = {};
+        createdCtx = this;
+      }
+      resume() {
+        resumeCalls += 1;
+        if (!shouldSucceed) {
+          return Promise.reject(new Error('NotAllowedError'));
+        }
+        this.state = 'running';
+        return Promise.resolve();
+      }
+      suspend() {
+        this.state = 'suspended';
+        return Promise.resolve();
+      }
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect() {},
+          disconnect() {},
+          start() {
+            oscStarted += 1;
+          },
+          stop() {
+            if (this.onended) this.onended();
+          },
+          onended: null,
+        };
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect() {},
+          disconnect() {},
+        };
+      }
+    }
+
+    const mockWinA = createMockWindowForAudio(RetryAudioContext);
+    globalThis.window = mockWinA;
+    const modA = await import('../desktop/ui/js/sound-synth.js?test=gesture-retry');
+    assert.equal(mockWinA.listenerCount('pointerdown'), 1);
+    assert.equal(mockWinA.listenerCount('keydown'), 1);
+
+    // Gesture #1: resume() must be called synchronously (before microtasks flush) and listeners remain attached on failure.
+    mockWinA.dispatch('pointerdown');
+    assert.equal(resumeCalls, 1, 'ctx.resume() must be called synchronously inside user gesture handler');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(createdCtx.state, 'suspended');
+    assert.equal(mockWinA.listenerCount('pointerdown'), 1, 'pointerdown listener must stay attached until running');
+    assert.equal(mockWinA.listenerCount('keydown'), 1, 'keydown listener must stay attached until running');
+
+    // Gesture #2: retry succeeds -> transitions to running and detaches warmup listeners.
+    shouldSucceed = true;
+    mockWinA.dispatch('keydown');
+    assert.equal(resumeCalls, 2, 'subsequent gesture must retry ctx.resume() synchronously');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(createdCtx.state, 'running');
+    assert.equal(mockWinA.listenerCount('pointerdown'), 0, 'pointerdown listener should detach once running');
+    assert.equal(mockWinA.listenerCount('keydown'), 0, 'keydown listener should detach once running');
+
+    modA.playPopSound(true);
+    assert.equal(oscStarted, 1);
+
+    // Case B: Hung pre-gesture resume() from playStatusSound must NOT deadlock subsequent user gesture!
+    let resumeCallsB = 0;
+    let oscStartedB = 0;
+    let ctxB = null;
+    let allowResumeB = false;
+
+    class HungThenGestureAudioContext extends RetryAudioContext {
+      constructor() {
+        super();
+        ctxB = this;
+      }
+      resume() {
+        resumeCallsB += 1;
+        if (!allowResumeB) {
+          // Simulates Chromium autoplay policy: non-gesture resume() returns a never-settling promise.
+          return new Promise(() => {});
+        }
+        this.state = 'running';
+        return Promise.resolve();
+      }
+      createOscillator() {
+        const osc = super.createOscillator();
+        osc.start = () => {
+          oscStartedB += 1;
+        };
+        return osc;
+      }
+    }
+
+    const mockWinB = createMockWindowForAudio(HungThenGestureAudioContext);
+    globalThis.window = mockWinB;
+    const modB = await import('../desktop/ui/js/sound-synth.js?test=hung-pre-gesture');
+
+    // Non-gesture status sound starts a hanging resume()
+    modB.playStatusSound('waiting', true);
+    assert.equal(resumeCallsB, 1, 'playStatusSound should call ctx.resume() synchronously');
+    assert.equal(ctxB.state, 'suspended');
+
+    // Real user gesture must force a fresh synchronous ctx.resume() instead of reusing the hung promise!
+    allowResumeB = true;
+    mockWinB.dispatch('pointerdown');
+    assert.equal(resumeCallsB, 2, 'gesture must not deadlock on a hung pre-gesture resumePromise');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(ctxB.state, 'running');
+
+    modB.playPopSound(true);
+    assert.equal(oscStartedB, 1);
+  } finally {
+    for (const id of pendingTimers) {
+      prevClearTimeout(id);
+    }
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    globalThis.window = prevWindow;
+  }
+});

@@ -7,7 +7,7 @@ import Darwin
 private final class SingleInstanceLock {
     private var fd: Int32 = -1
 
-    init?(lockFileName: String, authoritative: Bool) {
+    init?(lockFileName: String, authoritative: Bool, shouldTakeOver: () -> Bool = { true }) {
         let dir = PetSettings.settingsDirectory
         let fm = FileManager.default
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -35,6 +35,10 @@ private final class SingleInstanceLock {
                holderPid > 1,
                holderPid != getpid(),
                Self.isWhalePetProcess(pid: holderPid) {
+                guard shouldTakeOver() else {
+                    Darwin.close(opened)
+                    return nil
+                }
                 _ = Darwin.kill(holderPid, SIGTERM)
                 for _ in 0..<20 {
                     usleep(50_000)
@@ -148,20 +152,26 @@ final class WhalePetApp: NSObject, NSApplicationDelegate {
         let pushPort = parseUInt16Arg("--push-port", default: 47830)
         watchedParentPid = parsePidArg("--parent-pid")
 
-        let authoritative = !rawAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || watchedParentPid > 1
-
-        // Race-free atomic lock deduplication with clean plugin-reload handoff
-        guard let lock = SingleInstanceLock(lockFileName: "whale.lock", authoritative: authoritative) else {
-            NSApp.terminate(nil)
-            return
-        }
-        self.instanceLock = lock
-
-        // Arm parent watchdog BEFORE creating bridge/UI so an already-exited host exits cleanly without flashing UI
+        // Arm parent watchdog BEFORE acquiring instance lock so a dead-on-arrival launch never kills a live WhalePet
         guard startParentHostWatchdogIfNeeded() else {
             NSApp.terminate(nil)
             return
         }
+
+        let authoritative = !rawAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || watchedParentPid > 1
+        let parentPid = watchedParentPid
+        let initialPPid = initialParentPid
+
+        // Race-free atomic lock deduplication with clean plugin-reload handoff
+        guard let lock = SingleInstanceLock(
+            lockFileName: "whale.lock",
+            authoritative: authoritative,
+            shouldTakeOver: { WhalePetApp.isParentAlive(pid: parentPid, initialParentPid: initialPPid) }
+        ) else {
+            NSApp.terminate(nil)
+            return
+        }
+        self.instanceLock = lock
 
         installSigtermHandler()
         setupMainMenu()
@@ -236,6 +246,32 @@ final class WhalePetApp: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
+    private nonisolated static func isParentAlive(pid: pid_t, initialParentPid: pid_t) -> Bool {
+        guard pid > 1 else { return true }
+        if Darwin.kill(pid, 0) != 0 {
+            // Both ESRCH (gone) and EPERM (PID recycled by another UID) mean our parent is dead
+            return false
+        }
+        if initialParentPid == pid && getppid() != pid {
+            return false
+        }
+        var info = proc_bsdinfo()
+        let sz = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sz)
+        if ret == sz {
+            if info.pbi_status == UInt32(SZOMB) {
+                return false
+            }
+        } else if ret <= 0 && errno == ESRCH {
+            return false
+        }
+        return true
+    }
+
+    private func isWatchedParentAlive() -> Bool {
+        Self.isParentAlive(pid: watchedParentPid, initialParentPid: initialParentPid)
+    }
+
     /// Exit automatically if the parent DeepSeek Harness host process exits using kernel kqueue
     /// (ZERO polling timers / 0 wakeups/hour, race-free arm-before-verify against TOCTOU/zombies/PID-reuse).
     private func startParentHostWatchdogIfNeeded() -> Bool {
@@ -256,28 +292,7 @@ final class WhalePetApp: NSObject, NSApplicationDelegate {
         parentExitSource = source
 
         // 2. Verify parent is still alive, accessible, non-zombie, and not reparented away from us
-        let alive: Bool = {
-            if Darwin.kill(pid, 0) != 0 {
-                // Both ESRCH (gone) and EPERM (PID recycled by another UID) mean our parent is dead
-                return false
-            }
-            if initialParentPid == pid && getppid() != pid {
-                return false
-            }
-            var info = proc_bsdinfo()
-            let sz = Int32(MemoryLayout<proc_bsdinfo>.stride)
-            let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sz)
-            if ret == sz {
-                if info.pbi_status == UInt32(SZOMB) {
-                    return false
-                }
-            } else if ret <= 0 && errno == ESRCH {
-                return false
-            }
-            return true
-        }()
-
-        if !alive {
+        if !isWatchedParentAlive() {
             parentExitSource?.cancel()
             parentExitSource = nil
             return false
@@ -330,7 +345,7 @@ extension WhalePetApp: NSMenuDelegate {
             let pItem = NSMenuItem(title: pet.displayName, action: #selector(menuSelectPet(_:)), keyEquivalent: "")
             pItem.target = self
             pItem.representedObject = pet.id
-            pItem.state = (!controller.settings.pureMiniMode && controller.settings.selectedPetId == pet.id) ? .on : .off
+            pItem.state = (!controller.settings.pureMiniMode && controller.currentPet?.id == pet.id) ? .on : .off
             switchMenu.addItem(pItem)
         }
         switchMenu.addItem(.separator())

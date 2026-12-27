@@ -1,6 +1,6 @@
 {
   "name": "dsh-whale-pet",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "萌化小鲸娘桌面宠物插件 · Ultra-lightweight cross-platform Little Whale-Girl desktop pet companion for DeepSeek Harness (macOS Apple Silicon native Swift 6 + Windows 10/11 Tauri v2) with live task sync, Quick Chat, and remote approval.",
   "author": "jucide",
   "homepage": "https://github.com/jucide/dsh-whale-pet#readme",

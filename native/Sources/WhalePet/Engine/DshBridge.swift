@@ -179,11 +179,17 @@ final class DshBridge: ObservableObject {
         case error(status: String, json: String)
     }
 
-    nonisolated private func sendHTTPStatus(on connection: NWConnection, status: String, json: String) {
+    nonisolated private func sendHTTPStatus(
+        on connection: NWConnection,
+        status: String,
+        json: String,
+        onSent: (@Sendable () -> Void)? = nil
+    ) {
         let http = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"
         connection.send(content: http.data(using: .utf8), completion: .contentProcessed { [weak self] _ in
             self?.connectionRegistry.unregister(connection)
             connection.cancel()
+            onSent?()
         })
     }
 
@@ -406,7 +412,7 @@ final class DshBridge: ObservableObject {
                         self.sendHTTPStatus(on: connection, status: status, json: json)
                         return
                     }
-                } else if accumulated.count > Self.maxHeaderBytes {
+                } else if accumulated.count >= Self.maxHeaderBytes + 4 {
                     readDeadline.cancel()
                     self.sendHTTPStatus(on: connection, status: "431 Request Header Fields Too Large", json: #"{"ok":false,"error":"headers too large"}"#)
                     return
@@ -440,10 +446,12 @@ final class DshBridge: ObservableObject {
             readDeadline.cancel()
 
             if hdrs.target == "/shutdown" {
-                self.sendHTTPStatus(on: connection, status: "200 OK", json: #"{"ok":true}"#)
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isShutDown else { return }
-                    self.onShutdownRequested?()
+                self.sendHTTPStatus(on: connection, status: "200 OK", json: #"{"ok":true}"#) { [weak self] in
+                    guard let self else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isShutDown else { return }
+                        self.onShutdownRequested?()
+                    }
                 }
                 return
             }
@@ -606,6 +614,20 @@ final class DshBridge: ObservableObject {
         let now = Date()
         lastContactAt = now
 
+        // Reject stale out-of-order snapshots (within 30s backward window; tolerates NTP clock step >30s)
+        if let ts = snap.timestamp, ts.isFinite {
+            if let prevTs = lastAppliedSnapshotTimestamp {
+                let delta = prevTs - ts
+                if delta > 0.0 && delta <= 30.0 {
+                    return
+                }
+                if !isPush && delta == 0.0 && snap.escalation == nil {
+                    return
+                }
+            }
+            lastAppliedSnapshotTimestamp = ts
+        }
+
         let nextConnected = snap.connected ?? true
         if nextConnected {
             disconnectedStreak = 0
@@ -623,27 +645,13 @@ final class DshBridge: ObservableObject {
             deferBackupPollIfConnected()
         }
 
-        // Reject stale out-of-order snapshots (within 30s backward window; tolerates NTP clock step >30s)
-        if let ts = snap.timestamp, ts.isFinite {
-            if let prevTs = lastAppliedSnapshotTimestamp {
-                let delta = prevTs - ts
-                if delta > 0.0 && delta <= 30.0 {
-                    return
-                }
-                if !isPush && delta == 0.0 && snap.escalation == nil {
-                    return
-                }
-            }
-            lastAppliedSnapshotTimestamp = ts
-        }
-
         pruneExpiredApprovalTombstones(now: now)
 
         if let wireSessions = snap.sessions {
-            let existingById = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+            let existingById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let welcomeCards = sessions.filter { $0.isWelcomeCard }
             let demoCards = sessions.filter { $0.id.hasPrefix("demo-") }
-            let prevIds = Set(sessions.map(\.id))
+            let prevRealIds = Set(sessions.filter { !$0.isWelcomeCard && !$0.id.hasPrefix("demo-") }.map(\.id))
 
             var seenWireIds: Set<String> = []
             var mapped: [SessionActivity] = []
@@ -673,12 +681,10 @@ final class DshBridge: ObservableObject {
                 ))
             }
 
-            if !prevIds.isEmpty && mapped.contains(where: { !prevIds.contains($0.id) }) {
-                onNewSessionWave?()
-            }
-
-            mapped.insert(contentsOf: welcomeCards, at: 0)
-            for d in demoCards where !mapped.contains(where: { $0.id == d.id }) {
+            var seenFinalIds = Set(mapped.map(\.id))
+            let nonCollidingWelcome = welcomeCards.filter { seenFinalIds.insert($0.id).inserted }
+            mapped.insert(contentsOf: nonCollidingWelcome, at: 0)
+            for d in demoCards where seenFinalIds.insert(d.id).inserted {
                 mapped.append(d)
             }
             mapped.sort { a, b in
@@ -686,18 +692,24 @@ final class DshBridge: ObservableObject {
                 if a.status.priority != b.status.priority { return a.status.priority > b.status.priority }
                 return a.updatedAt > b.updatedAt
             }
-            if mapped.count > 14 {
-                mapped = Array(mapped.prefix(14))
-            }
-            if sessions != mapped {
-                sessions = mapped
+            let finalSessions = mapped.count > 14 ? Array(mapped.prefix(14)) : mapped
+
+            let hasNewRealSession = !prevRealIds.isEmpty && finalSessions.contains(where: {
+                !$0.isWelcomeCard && !$0.id.hasPrefix("demo-") && !prevRealIds.contains($0.id)
+            })
+
+            if sessions != finalSessions {
+                sessions = finalSessions
                 saveCachedSessions()
+            }
+            if hasNewRealSession {
+                onNewSessionWave?()
             }
         }
 
         var firedApprovalArrival = false
         if let wireApprovals = snap.pendingApprovals {
-            let existingById = Dictionary(uniqueKeysWithValues: pendingApprovals.map { ($0.id, $0) })
+            let existingById = Dictionary(pendingApprovals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let existingDemo = pendingApprovals.filter { $0.source == .demo }
             var seenBatchIds: Set<String> = []
             var newItems: [PendingApprovalRequest] = []
@@ -800,7 +812,8 @@ final class DshBridge: ObservableObject {
         // Graceful fallback: copy prompt & focus DeepSeek Harness
         var fallback = trimmed
         if !attachments.isEmpty {
-            fallback += "\n\n" + attachments.map { $0.fileURL.path }.joined(separator: "\n")
+            let paths = attachments.map { $0.fileURL.path }.joined(separator: "\n")
+            fallback = fallback.isEmpty ? paths : "\(fallback)\n\n\(paths)"
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(fallback, forType: .string)
@@ -843,12 +856,15 @@ final class DshBridge: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 var postSucceededOrGone = false
+                var cleanedUp = false
                 defer {
-                    self.resolvingApprovalIds.remove(id)
-                    if postSucceededOrGone {
-                        self.recentlyResolvedApprovals[id] = Date()
-                    } else {
-                        self.recentlyResolvedApprovals.removeValue(forKey: id)
+                    if !cleanedUp {
+                        self.resolvingApprovalIds.remove(id)
+                        if postSucceededOrGone {
+                            self.recentlyResolvedApprovals[id] = Date()
+                        } else {
+                            self.recentlyResolvedApprovals.removeValue(forKey: id)
+                        }
                     }
                 }
                 if !self.bridgeAuthToken.isEmpty,
@@ -868,7 +884,11 @@ final class DshBridge: ObservableObject {
                         }
                     }
                 }
-                if !postSucceededOrGone {
+                cleanedUp = true
+                self.resolvingApprovalIds.remove(id)
+                if postSucceededOrGone {
+                    self.recentlyResolvedApprovals[id] = Date()
+                } else {
                     self.recentlyResolvedApprovals.removeValue(forKey: id)
                 }
                 await self.refreshStateFromPlugin()
@@ -1066,7 +1086,10 @@ final class DshBridge: ObservableObject {
     private func loadCachedSessions() {
         guard let data = try? Data(contentsOf: Self.sessionsCacheURL),
               let cached = try? JSONDecoder().decode([SessionActivity].self, from: data) else { return }
-        self.sessions = cached.filter { !$0.isWelcomeCard && !$0.id.hasPrefix("demo-") }
+        var seenIds: Set<String> = []
+        self.sessions = cached.filter {
+            !$0.id.isEmpty && !$0.isWelcomeCard && !$0.id.hasPrefix("demo-") && seenIds.insert($0.id).inserted
+        }
         self.mutedSessionIds = Set(self.sessions.filter(\.isMuted).map(\.id))
         self.lastSavedSessionsData = data
     }

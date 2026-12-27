@@ -48,7 +48,7 @@
 - **本地端口自动回退**：默认使用 `127.0.0.1:47829`（桥接）与 `127.0.0.1:47830`（推送）；若遇到 Windows Hyper-V / WSL2 / WinNAT 保留端口段冲突（`EACCES` / `EADDRINUSE`），插件会自动回退到系统分配的可用回环端口，无需手动配置。
 - **网络代理与环境变量**：
   - 自动遵循标准 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 环境变量；
-  - `DSH_WHALE_PET_RELEASE_BASE_URL`：自定义下载基址（必须使用 **HTTPS 且指向公网 IP**，拒绝明文 HTTP 或 RFC1918 等私网/局域网地址）。默认仍只信任包内固定哈希或官方 Release 的 `SHA256SUMS.txt`；若需在完全隔离的内网部署，请改用下方离线缓存目录（`DSH_WHALE_PET_CACHE_DIR` / `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.2\`）；
+  - `DSH_WHALE_PET_RELEASE_BASE_URL`：自定义下载基址（必须使用 **HTTPS 且指向公网 IP**，拒绝明文 HTTP 或 RFC1918 等私网/局域网地址）。默认仍只信任包内固定哈希或官方 Release 的 `SHA256SUMS.txt`；若需在完全隔离的内网部署，请改用下方离线缓存目录（`DSH_WHALE_PET_CACHE_DIR` / `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.3\`）；
   - `DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS=1`：仅在公网自定义 HTTPS 镜像无法访问 GitHub 时显式开启，用于信任镜像站提供的 `SHA256SUMS.txt`；
   - 其他常用可选环境变量：`DSH_WHALE_PET_CACHE_DIR`（自定义二进制缓存根目录）、`DSH_WHALE_PET_PORT`（插件桥接端口，默认 `47829`）、`DSH_WHALE_PET_PUSH_PORT`（本地推送端口，默认 `47830`）、`DSH_WHALE_PET_NO_GUI=1`（无头模式，仅启动桥接不拉起桌面宠物窗口）。
 
@@ -58,7 +58,7 @@
 2. **仅 Windows 离线环境需额外步骤**：从同一 Release 页面下载对应二进制资产（若当前版本的哈希尚未内置于 `lib/release-checksums.json`，还需一并下载 `SHA256SUMS.txt` 或 `<assetName>.sha256`）：
    - Windows x64：`whale-pet-win32-x64.exe`
    - Windows ARM64：`whale-pet-win32-arm64.exe`（若无则下载 `whale-pet-win32-x64.exe`）
-   将 **二进制文件**（以及可选的 `SHA256SUMS.txt` / `<assetName>.sha256`）放入离线缓存目录 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.2\`（如已设置 `DSH_WHALE_PET_CACHE_DIR` 则为该目录下的 `v1.1.2\`）。启动时插件会核对 SHA-256 并直接复用本地缓存，无需联网。
+   将 **二进制文件**（以及可选的 `SHA256SUMS.txt` / `<assetName>.sha256`）放入离线缓存目录 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.3\`（如已设置 `DSH_WHALE_PET_CACHE_DIR` 则为该目录下的 `v1.1.3\`）。启动时插件会核对 SHA-256 并直接复用本地缓存，无需联网。
 3. 打开 **DeepSeek Harness** → **插件** → **添加插件** → 填入解压后的本地目录绝对路径 → 点击 **安装**。
 
 ### 更新插件
@@ -96,7 +96,7 @@ DeepSeek Harness 的第三方插件不会自动覆盖升级；后续更新新版
 `dsh-whale-pet` 为开源项目，Windows 可执行文件由公开透明的 **GitHub Actions** 工作流自动编译并发布，暂未购买付费 EV/OV 代码签名证书，因此首次运行可能触发 Windows SmartScreen 的未知发布者提示。
 插件在下载与启动时已强制校验 **SHA-256 哈希**（比对包内固定校验表或官方 Release 的 `SHA256SUMS.txt`）。你也可以自行用 PowerShell 核对文件哈希与 Release 中的 `SHA256SUMS.txt` 是否一致：
 ```powershell
-Get-FileHash "$env:USERPROFILE\.dsh\whale-pet\bin\v1.1.2\whale-pet-win32-x64.exe" -Algorithm SHA256
+Get-FileHash "$env:USERPROFILE\.dsh\whale-pet\bin\v1.1.3\whale-pet-win32-x64.exe" -Algorithm SHA256
 ```
 确认一致后，在提示框中点击 **「更多信息」→「仍要运行」** 即可。
 
@@ -107,7 +107,7 @@ Get-FileHash "$env:USERPROFILE\.dsh\whale-pet\bin\v1.1.2\whale-pet-win32-x64.exe
 3. **查看诊断日志**（自动脱敏，不记录认证令牌与对话内容，单文件满 256 KiB 自动轮转）：
    - 宿主插件日志（生命周期、端口回退、代理/镜像下载与拉起记录）：`%USERPROFILE%\.dsh\whale-pet\plugin.log`（macOS 为 `~/.dsh/whale-pet/plugin.log`）
    - Windows 桌面宠物运行日志（窗口/WebView2/托盘运行信息）：`%USERPROFILE%\.dsh\whale-pet\desktop.log`
-4. **网络受限时改用离线缓存**：若所在环境完全无法访问 GitHub 与镜像站，可参考上方「方式 2：通过 GitHub Releases 离线安装」将 `.exe` 放入 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.2\` 后点击 **「重试」** 即可。
+4. **网络受限时改用离线缓存**：若所在环境完全无法访问 GitHub 与镜像站，可参考上方「方式 2：通过 GitHub Releases 离线安装」将 `.exe` 放入 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.3\` 后点击 **「重试」** 即可。
 
 ### 3. 通过浏览器手动下载压缩包后 macOS 提示“无法验证开发者 / 已损坏”？
 直接通过 DeepSeek Harness「添加插件」拉取通常不会触发隔离。如果你是从浏览器下载了 `.zip` / `.tgz` 解压安装并被系统拦截，在终端对解压目录执行一次解除隔离属性即可：

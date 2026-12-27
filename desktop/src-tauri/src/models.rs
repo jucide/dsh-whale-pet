@@ -882,6 +882,7 @@ pub struct BootstrapPayload {
     pub bridge_port: u16,
     pub snapshot: BridgeStatePayload,
     pub monitors: MonitorsPayload,
+    pub power_state: PowerStatePayload,
     pub welcome_just_shown: bool,
 }
 
@@ -1166,5 +1167,47 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn bootstrap_payload_serializes_power_state_camel_case() {
+        let payload = BootstrapPayload {
+            settings: PetSettings::default(),
+            pets: Vec::new(),
+            capabilities: CapabilitiesPayload {
+                is_wayland: false,
+                global_cursor: true,
+                absolute_position: true,
+                platform: "windows".to_string(),
+            },
+            shortcut_label: "Alt+Shift+Space".to_string(),
+            is_visible: true,
+            bridge_port: DEFAULT_BRIDGE_PORT,
+            snapshot: BridgeStatePayload {
+                connected: false,
+                client_connected: false,
+                sessions: Vec::new(),
+                pending_approvals: Vec::new(),
+                escalation: None,
+                latest_notice: None,
+            },
+            monitors: MonitorsPayload {
+                monitors: Vec::new(),
+                active_monitor_id: None,
+                current_monitor_id: None,
+                primary_monitor_id: None,
+                win_x: 0,
+                win_y: 0,
+                scale_factor: 1.0,
+                is_pure_wayland: false,
+            },
+            power_state: PowerStatePayload {
+                paused: false,
+                low_power_mode: true,
+            },
+            welcome_just_shown: false,
+        };
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(json.contains("\"powerState\":{\"paused\":false,\"lowPowerMode\":true}"));
     }
 }

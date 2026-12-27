@@ -179,8 +179,8 @@ final class SpriteCatalog: ObservableObject {
     }
 
     /// Single-open ImageIO validator & optional decoder: enforces lstat regular file, <= 32 MB, PNG/WebP UTI,
-    /// non-cached decode (`kCGImageSourceShouldCache: false`), and exact V1/V2/V3 dimensions.
-    nonisolated static func inspectAndDecodeImage(at url: URL, decode: Bool) -> (version: PetSpriteVersion, uti: String, image: CGImage?)? {
+    /// configurable ImageIO caching (`shouldCache`), and exact V1/V2/V3 dimensions.
+    nonisolated static func inspectAndDecodeImage(at url: URL, decode: Bool, shouldCache: Bool = false) -> (version: PetSpriteVersion, uti: String, image: CGImage?)? {
         var st = stat()
         guard lstat(url.path, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
@@ -199,7 +199,7 @@ final class SpriteCatalog: ObservableObject {
         guard decode else {
             return (headerVersion, uti, nil)
         }
-        let decodeOpts: CFDictionary = [kCGImageSourceShouldCache: false] as CFDictionary
+        let decodeOpts: CFDictionary = [kCGImageSourceShouldCache: shouldCache] as CFDictionary
         guard let cg = CGImageSourceCreateImageAtIndex(src, 0, decodeOpts),
               let decodedVersion = PetSpriteVersion.detect(width: cg.width, height: cg.height),
               decodedVersion == headerVersion else {
@@ -272,7 +272,7 @@ final class SpriteCatalog: ObservableObject {
                 displayName: stem,
                 description: "自定义 V\(version.rawValue) 精灵图集",
                 spriteVersionNumber: version.rawValue,
-                spritesheetFilePath: url.path,
+                spritesheetFilePath: url.standardizedFileURL.resolvingSymlinksInPath().path,
                 isBuiltIn: false,
                 folderName: url.lastPathComponent
             )
@@ -345,9 +345,13 @@ final class SpriteCatalog: ObservableObject {
                 }
                 try Self.atomicInstallStagedItem(stageFolder, to: destURL)
             }
+            let installedURL = destURL.standardizedFileURL.resolvingSymlinksInPath()
             SpriteSheetCache.shared.invalidate(pathPrefix: destURL.path)
+            if installedURL.path != destURL.path {
+                SpriteSheetCache.shared.invalidate(pathPrefix: installedURL.path)
+            }
             reload()
-            guard let desc = pets.first(where: { !$0.isBuiltIn && $0.folderName == safeName }) ?? loadCustomPet(at: destURL) else {
+            guard let desc = pets.first(where: { !$0.isBuiltIn && $0.folderName == installedURL.lastPathComponent }) ?? loadCustomPet(at: installedURL) else {
                 throw NSError(domain: "WhalePet", code: 2, userInfo: [NSLocalizedDescriptionKey: "导入后读取图集失败"])
             }
             return desc
@@ -377,9 +381,13 @@ final class SpriteCatalog: ObservableObject {
                 }
                 try Self.atomicInstallStagedItem(stageFile, to: destURL)
             }
+            let installedURL = destURL.standardizedFileURL.resolvingSymlinksInPath()
             SpriteSheetCache.shared.invalidate(pathPrefix: destURL.path)
+            if installedURL.path != destURL.path {
+                SpriteSheetCache.shared.invalidate(pathPrefix: installedURL.path)
+            }
             reload()
-            guard let desc = pets.first(where: { !$0.isBuiltIn && $0.folderName == destFileName }) ?? loadCustomPet(at: destURL) else {
+            guard let desc = pets.first(where: { !$0.isBuiltIn && $0.folderName == installedURL.lastPathComponent }) ?? loadCustomPet(at: installedURL) else {
                 throw NSError(domain: "WhalePet", code: 2, userInfo: [NSLocalizedDescriptionKey: "导入后读取图集失败"])
             }
             return desc
@@ -433,7 +441,7 @@ final class SpriteSheetCache {
     private var evictTask: Task<Void, Never>?
 
     nonisolated static func decodeExactCGImage(at url: URL) -> CGImage? {
-        SpriteCatalog.inspectAndDecodeImage(at: url, decode: true)?.image
+        SpriteCatalog.inspectAndDecodeImage(at: url, decode: true, shouldCache: true)?.image
     }
 
     func updatePreviewCacheLimit(catalogCount: Int) {

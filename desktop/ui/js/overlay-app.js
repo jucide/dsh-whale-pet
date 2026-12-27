@@ -1,6 +1,7 @@
 // 1:1 macOS-parity Overlay Controller for dsh-whale-pet (zero-bundler Tauri v2 ESM).
 
 import {
+  CANVAS_HEIGHT,
   BUILT_IN_PETS,
   STATUS_META,
   DEFAULT_SETTINGS,
@@ -421,7 +422,7 @@ function persistCurrentDisplayPosition() {
   const mon = activeMonitor();
   if (!mon) return;
   const scale = mon.scaleFactor || 1;
-  const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
+  const anchor = mascotRectInCanvas(state.settings, state.expandsUpward, effectiveCanvasHeight());
   state.settings.positionsByDisplay[mon.id] = {
     centerX: state.winPosPhys.x + (anchor.left + anchor.width / 2) * scale,
     centerY: state.winPosPhys.y + (anchor.top + anchor.height / 2) * scale,
@@ -444,7 +445,7 @@ async function refreshMonitorsInfo() {
     if (Number.isFinite(info.scaleFactor) && info.scaleFactor > 0) {
       state.currentScaleFactor = info.scaleFactor;
     }
-    if (Number.isFinite(info.winX) && Number.isFinite(info.winY)) {
+    if (Number.isFinite(info.winX) && Number.isFinite(info.winY) && !state.isDragging) {
       state.winPosPhys = { x: info.winX, y: info.winY };
     }
   }
@@ -452,6 +453,7 @@ async function refreshMonitorsInfo() {
 }
 
 function updateQuadrantLayout() {
+  if (state.isDragging) return 0;
   const mon = activeMonitor();
   if (!mon) return 0;
   const flip = computeQuadrantFlip(
@@ -464,9 +466,6 @@ function updateQuadrantLayout() {
   if (flip.expandsUpward !== state.expandsUpward) {
     state.expandsUpward = flip.expandsUpward;
     state.winPosPhys.y += flip.deltaY;
-    if (state.dragOrigin) {
-      state.dragOrigin.startWinY += flip.deltaY;
-    }
     el.root.dataset.expand = state.expandsUpward ? 'up' : 'down';
     if (state.capabilities.absolutePosition) {
       invoke('set_window_position', {
@@ -519,16 +518,17 @@ async function restoreInitialPlacement() {
   const mon = activeMonitor();
   if (!mon || !state.capabilities.absolutePosition) return;
   const scale = mon.scaleFactor || 1;
+  const canvasH = effectiveCanvasHeight();
   const saved = state.settings.positionsByDisplay[mon.id];
   let origin;
   if (saved && Number.isFinite(saved.centerX) && Number.isFinite(saved.centerY)) {
-    const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
+    const anchor = mascotRectInCanvas(state.settings, state.expandsUpward, canvasH);
     origin = {
       x: saved.centerX - (anchor.left + anchor.width / 2) * scale,
       y: saved.centerY - (anchor.top + anchor.height / 2) * scale,
     };
   } else {
-    origin = defaultSpawnOriginPhysical(mon, state.settings);
+    origin = defaultSpawnOriginPhysical(mon, state.settings, canvasH);
   }
   state.winPosPhys = origin;
   updateQuadrantLayout();
@@ -539,10 +539,17 @@ async function restoreInitialPlacement() {
       mon,
       state.settings,
       state.expandsUpward,
+      canvasH,
     );
     await applyWindowPosition(pos.x, pos.y);
   } else {
-    const clamped = clampOriginPhysical(state.winPosPhys, mon, state.settings, state.expandsUpward);
+    const clamped = clampOriginPhysical(
+      state.winPosPhys,
+      mon,
+      state.settings,
+      state.expandsUpward,
+      canvasH,
+    );
     await applyWindowPosition(clamped.x, clamped.y);
   }
 }
@@ -558,7 +565,14 @@ function unstashFromEdge() {
 
   const mon = activeMonitor();
   if (mon && state.capabilities.absolutePosition) {
-    const target = unstashTargetPhysical(state.winPosPhys, edge, mon, state.settings, state.expandsUpward);
+    const target = unstashTargetPhysical(
+      state.winPosPhys,
+      edge,
+      mon,
+      state.settings,
+      state.expandsUpward,
+      effectiveCanvasHeight(),
+    );
     const startX = state.winPosPhys.x;
     const startY = state.winPosPhys.y;
     const targetX = Math.round(target.x);
@@ -1154,6 +1168,7 @@ function updateSessionRowElement(row, item, nowSec) {
     const label = isMuted ? '取消静音' : '静音此会话';
     r.muteBtn.title = label;
     r.muteBtn.setAttribute('aria-label', label);
+    r.muteBtn.classList.toggle('muted', isMuted);
     r.muteBtn.textContent = '';
     r.muteBtn.append(makeSvg(isMuted ? ICON_PATHS.bellSlash : ICON_PATHS.bell, 11, 2.0));
   }
@@ -1344,7 +1359,8 @@ function renderPetAndPill() {
 
   el.fileDropRing.classList.toggle('hidden', !state.isFileDropTargeted || state.settings.pureMiniMode);
   el.miniPill.classList.toggle('drop-target', state.isFileDropTargeted && state.settings.pureMiniMode);
-  el.pillAnchor.classList.toggle('hidden', isStashed);
+  el.pillAnchor.classList.toggle('stashed-placeholder', isStashed);
+  el.pillAnchor.setAttribute('aria-hidden', String(isStashed));
   el.miniPill.classList.toggle('pure-mini', state.settings.pureMiniMode);
   const chatTitle = `快捷对话 (${state.shortcutLabel})`;
   if (el.pillChatBtn.title !== chatTitle) {
@@ -1672,6 +1688,7 @@ function startThrowLoop(initialVel) {
     refreshAnimationLoop(true);
     return;
   }
+  updateQuadrantLayout();
   let physicsState = {
     x: state.winPosPhys.x,
     y: state.winPosPhys.y,
@@ -1687,7 +1704,14 @@ function startThrowLoop(initialVel) {
     const dt = (now - lastNow) / 1000;
     lastNow = now;
     const curMon = activeMonitor() || mon;
-    const next = stepThrowPhysics(physicsState, dt, curMon, state.settings, state.expandsUpward);
+    const next = stepThrowPhysics(
+      physicsState,
+      dt,
+      curMon,
+      state.settings,
+      state.expandsUpward,
+      effectiveCanvasHeight(),
+    );
     physicsState = {
       x: next.x,
       y: next.y,
@@ -1721,9 +1745,18 @@ function startThrowLoop(initialVel) {
       scheduleInteractiveRectsReport();
       return;
     }
+    const nextHeading = headingFromVelocityYDown(next.vx, next.vy);
+    if (nextHeading !== null && nextHeading !== state.directionalHeading) {
+      state.directionalHeading = nextHeading;
+      refreshAnimationLoop(false);
+    }
     state.throwRafId = requestAnimationFrame(step);
   };
 
+  const initialHeading = headingFromVelocityYDown(initialVel.vx, initialVel.vy);
+  if (initialHeading !== null && initialHeading !== state.directionalHeading) {
+    state.directionalHeading = initialHeading;
+  }
   refreshAnimationLoop(false);
   state.throwRafId = requestAnimationFrame(step);
 }
@@ -1734,6 +1767,7 @@ async function runDragStep() {
     state.dragStepQueued = true;
     return;
   }
+  const token = state.dragToken;
   state.dragStepping = true;
   try {
     const res = await invoke('step_drag_from_cursor', {
@@ -1742,7 +1776,7 @@ async function runDragStep() {
       startWinX: state.dragOrigin.startWinX,
       startWinY: state.dragOrigin.startWinY,
     });
-    if (res && state.isDragging) {
+    if (res && state.isDragging && token === state.dragToken) {
       state.winPosPhys = { x: res.winX, y: res.winY };
       if (Number.isFinite(res.scaleFactor) && res.scaleFactor > 0) {
         state.currentScaleFactor = res.scaleFactor;
@@ -1755,7 +1789,6 @@ async function runDragStep() {
       ) {
         state.dragSamples.shift();
       }
-      updateQuadrantLayout();
       if (state.dragDidMove && nowSec - state.lastHeadingSwitchSec >= 0.055) {
         const vel = computeDragVelocity(state.dragSamples, nowSec, state.currentScaleFactor);
         const heading = headingFromVelocityYDown(vel.vx, vel.vy);
@@ -1768,7 +1801,7 @@ async function runDragStep() {
     }
   } finally {
     state.dragStepping = false;
-    if (state.dragStepQueued && state.isDragging) {
+    if (state.dragStepQueued && state.isDragging && token === state.dragToken) {
       state.dragStepQueued = false;
       runDragStep();
     }
@@ -1834,16 +1867,21 @@ function beginDragPointer(ev, targetEl, isPureMiniTap) {
 
   refreshAnimationLoop(false);
 
+  const token = ++state.dragToken;
   if (!state.capabilities.absolutePosition) {
     return;
   }
 
-  const token = ++state.dragToken;
   state.dragStartPending = true;
   state.dragEndedBeforeStart = false;
   invoke('set_drag_active', { active: true })
     .then((origin) => {
-      if (token !== state.dragToken) return;
+      if (token !== state.dragToken) {
+        if (!state.isDragging && state.capabilities.absolutePosition) {
+          invoke('set_drag_active', { active: false }).catch(() => {});
+        }
+        return;
+      }
       state.dragStartPending = false;
       if (state.dragEndedBeforeStart || !state.isDragging) {
         invoke('set_drag_active', { active: false }).catch(() => {});
@@ -1924,6 +1962,7 @@ function moveDragPointer(ev) {
 async function cancelDragPointer(ev) {
   if (!state.isDragging) return;
   if (ev && ev.pointerId !== undefined && ev.pointerId !== state.dragPointerId) return;
+  const token = state.dragToken;
   const targetEl = state.dragTargetEl;
   const pointerId = state.dragPointerId;
   const didMove = state.dragDidMove;
@@ -1956,8 +1995,10 @@ async function cancelDragPointer(ev) {
     state.dragEndedBeforeStart = true;
   } else if (state.capabilities.absolutePosition) {
     await invoke('set_drag_active', { active: false }).catch(() => {});
+    if (token !== state.dragToken) return;
   }
 
+  if (token !== state.dragToken) return;
   if (!state.settings.stashedEdge) {
     clampToCurrentMonitor();
   }
@@ -1970,13 +2011,18 @@ async function cancelDragPointer(ev) {
 }
 
 function cleanupOnHide() {
+  state.dragToken += 1;
+  const hadPendingDrag = state.dragStartPending;
+  const wasDragging = state.isDragging;
+  state.dragStartPending = false;
+  state.dragEndedBeforeStart = false;
   clearRevealPaintGrace();
   cancelMotionAnimations();
   if (state.rectReportRafId !== null) {
     cancelAnimationFrame(state.rectReportRafId);
     state.rectReportRafId = null;
   }
-  if (state.isDragging) {
+  if (wasDragging) {
     const targetEl = state.dragTargetEl;
     const pointerId = state.dragPointerId;
     // Clear drag state BEFORE releasePointerCapture so lostpointercapture won't re-enter.
@@ -1997,11 +2043,9 @@ function cleanupOnHide() {
         // Ignore release errors.
       }
     }
-    if (state.dragStartPending) {
-      state.dragEndedBeforeStart = true;
-    } else if (state.capabilities.absolutePosition) {
-      invoke('set_drag_active', { active: false }).catch(() => {});
-    }
+  }
+  if ((wasDragging || hadPendingDrag) && state.capabilities.absolutePosition) {
+    invoke('set_drag_active', { active: false }).catch(() => {});
   }
   state.dragIsDoubleTap = false;
   state.dragDismissedContextMenu = false;
@@ -2030,6 +2074,7 @@ function cleanupOnHide() {
 
 async function endDragPointer(ev) {
   if (!state.isDragging || ev.pointerId !== state.dragPointerId) return;
+  const token = state.dragToken;
   const targetEl = state.dragTargetEl;
   const pointerId = state.dragPointerId;
   const origin = state.dragOrigin;
@@ -2038,6 +2083,7 @@ async function endDragPointer(ev) {
   const dismissedContextMenu = state.dragDismissedContextMenu;
   const tapLocalX = state.dragStartLocalX;
   const didMove = state.dragDidMove;
+  const dragSamplesSnapshot = didMove ? [...state.dragSamples] : [];
 
   // Clear drag state BEFORE releasePointerCapture so lostpointercapture won't re-enter.
   state.isDragging = false;
@@ -2049,6 +2095,7 @@ async function endDragPointer(ev) {
   state.dragIsDoubleTap = false;
   state.dragDismissedContextMenu = false;
   state.dragStepQueued = false;
+  state.dragSamples = [];
 
   if (targetEl && pointerId !== null) {
     try {
@@ -2068,6 +2115,7 @@ async function endDragPointer(ev) {
         startWinX: origin.startWinX,
         startWinY: origin.startWinY,
       });
+      if (token !== state.dragToken) return;
       if (res && Number.isFinite(res.winX) && Number.isFinite(res.winY)) {
         state.winPosPhys = { x: res.winX, y: res.winY };
         if (Number.isFinite(res.scaleFactor) && res.scaleFactor > 0) {
@@ -2075,17 +2123,17 @@ async function endDragPointer(ev) {
         }
         const nowSec = performance.now() / 1000;
         if (Number.isFinite(res.cursorX) && Number.isFinite(res.cursorY)) {
-          state.dragSamples.push({ t: nowSec, x: res.cursorX, y: res.cursorY });
+          dragSamplesSnapshot.push({ t: nowSec, x: res.cursorX, y: res.cursorY });
           while (
-            state.dragSamples.length > 8 ||
-            (state.dragSamples.length > 2 && nowSec - state.dragSamples[0].t > 0.09)
+            dragSamplesSnapshot.length > 8 ||
+            (dragSamplesSnapshot.length > 2 && nowSec - dragSamplesSnapshot[0].t > 0.09)
           ) {
-            state.dragSamples.shift();
+            dragSamplesSnapshot.shift();
           }
         }
-        updateQuadrantLayout();
       }
     } catch {
+      if (token !== state.dragToken) return;
       // Keep last known position if final drag step fails.
     }
   }
@@ -2094,11 +2142,11 @@ async function endDragPointer(ev) {
     state.dragEndedBeforeStart = true;
   } else if (state.capabilities.absolutePosition) {
     await invoke('set_drag_active', { active: false }).catch(() => {});
+    if (token !== state.dragToken) return;
   }
 
   if (!didMove) {
     state.directionalHeading = null;
-    state.dragSamples = [];
     if (dismissedContextMenu || wasDoubleTap) {
       scheduleInteractiveRectsReport();
       return;
@@ -2120,9 +2168,9 @@ async function endDragPointer(ev) {
     Number.isFinite(state.currentScaleFactor) && state.currentScaleFactor > 0
       ? state.currentScaleFactor
       : activeMonitor()?.scaleFactor || 1;
-  const releaseVel = computeDragVelocity(state.dragSamples, performance.now() / 1000, scaleFactor);
-  state.dragSamples = [];
+  const releaseVel = computeDragVelocity(dragSamplesSnapshot, performance.now() / 1000, scaleFactor);
   await refreshMonitorsInfo();
+  if (token !== state.dragToken) return;
   const mon = activeMonitor();
 
   if (mon && state.settings.edgeStashEnabled && !state.settings.pureMiniMode) {
@@ -2132,6 +2180,7 @@ async function endDragPointer(ev) {
       state.settings,
       state.expandsUpward,
       state.monitorsInfo,
+      effectiveCanvasHeight(),
     );
     if (stash) {
       state.directionalHeading = null;
@@ -2140,6 +2189,7 @@ async function endDragPointer(ev) {
       state.isQuickChatOpen = false;
       syncRelativeTimeTimer();
       await applyWindowPosition(stash.x, stash.y);
+      if (token !== state.dragToken) return;
       updateQuadrantLayout();
       persistCurrentDisplayPosition();
       scheduleSaveSettings(true);
@@ -2297,7 +2347,7 @@ function applyBridgeState(snapshot, { isBootstrap = false } = {}) {
     pendingApprovals: approvals,
   };
 
-  if (!isBootstrap) {
+  if (!isBootstrap && state.settings.visibilityMode !== 'hidden' && !state.powerPaused) {
     if (newApprovalArrived) {
       if (state.settings.stashedEdge) unstashFromEdge();
       if (!state.isVisible) {
@@ -2605,6 +2655,53 @@ function reconcilePetCache(prevPets, nextPets) {
   }
 }
 
+function invalidateCustomPetsInCache(prevPets, nextPets) {
+  const customIds = new Set();
+  for (const pet of prevPets) {
+    if (pet && !pet.isBuiltIn && pet.id) customIds.add(pet.id);
+  }
+  for (const pet of nextPets) {
+    if (pet && !pet.isBuiltIn && pet.id) customIds.add(pet.id);
+  }
+  for (const id of customIds) {
+    spriteCache.invalidatePet(id);
+  }
+  if (customIds.size > 0) {
+    state.lastDrawnSpriteKey = '';
+  }
+}
+
+function applyPowerState(payload, { isBootstrap = false } = {}) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const nextPaused = Boolean(p.paused);
+  const nextLpm = Boolean(p.lowPowerMode);
+  const changed = nextPaused !== state.powerPaused || nextLpm !== state.lowPowerMode;
+  state.powerPaused = nextPaused;
+  state.lowPowerMode = nextLpm;
+  if (!changed && !isBootstrap) return;
+
+  if (state.lowPowerMode) {
+    state.currentGazeCell = null;
+  }
+  if (isPowerPaused()) {
+    stopFrameTimer();
+    el.petCanvasWrap.classList.remove('floating');
+    syncRelativeTimeTimer();
+  } else if (!isBootstrap) {
+    if (state.isActivityStackOpen && state.isVisible) {
+      renderActivityStack();
+    }
+    syncRelativeTimeTimer();
+    if (!state.lowPowerMode) {
+      reevaluateGazeFromLastCursor();
+    }
+    refreshAnimationLoop(true);
+  }
+  if (!isBootstrap) {
+    scheduleInteractiveRectsReport();
+  }
+}
+
 async function bindTauriEvents() {
   try {
     await listen('whale://bridge-state', (event) => {
@@ -2663,6 +2760,7 @@ async function bindTauriEvents() {
               mon,
               state.settings,
               state.expandsUpward,
+              effectiveCanvasHeight(),
             );
             const rx = Math.round(pos.x);
             const ry = Math.round(pos.y);
@@ -2686,6 +2784,17 @@ async function bindTauriEvents() {
       if (state.settings.visibilityMode === 'hidden' && state.isVisible) {
         state.isVisible = false;
         cleanupOnHide();
+      } else if (
+        prev.visibilityMode !== 'on-demand' &&
+        state.settings.visibilityMode === 'on-demand' &&
+        state.isVisible &&
+        !state.isQuickChatOpen &&
+        !state.isActivityStackOpen &&
+        state.bridge.pendingApprovals.length === 0
+      ) {
+        state.isVisible = false;
+        cleanupOnHide();
+        invoke('set_overlay_visible', { visible: false, persistHiddenMode: false }).catch(() => {});
       } else if (state.settings.visibilityMode === 'always' && !state.isVisible) {
         state.isVisible = true;
         becameVisible = true;
@@ -2727,7 +2836,9 @@ async function bindTauriEvents() {
     await listen('whale://pets-updated', (event) => {
       if (Array.isArray(event.payload) && event.payload.length > 0) {
         reconcilePetCache(state.pets, event.payload);
+        invalidateCustomPetsInCache(state.pets, event.payload);
         state.pets = event.payload;
+        spriteCache.invalidateCanvas(el.spriteCanvas);
         state.lastDrawnSpriteKey = '';
         refreshAnimationLoop(true);
       }
@@ -2959,32 +3070,7 @@ async function bindTauriEvents() {
 
   try {
     await listen('whale://power-state', (event) => {
-      const p = event.payload || {};
-      const nextPaused = Boolean(p.paused);
-      const nextLpm = Boolean(p.lowPowerMode);
-      const changed = nextPaused !== state.powerPaused || nextLpm !== state.lowPowerMode;
-      state.powerPaused = nextPaused;
-      state.lowPowerMode = nextLpm;
-      if (!changed) return;
-
-      if (state.lowPowerMode) {
-        state.currentGazeCell = null;
-      }
-      if (isPowerPaused()) {
-        stopFrameTimer();
-        el.petCanvasWrap.classList.remove('floating');
-        syncRelativeTimeTimer();
-      } else {
-        if (state.isActivityStackOpen && state.isVisible) {
-          renderActivityStack();
-        }
-        syncRelativeTimeTimer();
-        if (!state.lowPowerMode) {
-          reevaluateGazeFromLastCursor();
-        }
-        refreshAnimationLoop(true);
-      }
-      scheduleInteractiveRectsReport();
+      applyPowerState(event.payload);
     });
   } catch {
     // Continue registering remaining events if one listener fails.
@@ -3020,6 +3106,7 @@ async function bindTauriEvents() {
               mon,
               state.settings,
               state.expandsUpward,
+              effectiveCanvasHeight(),
             );
             const rx = Math.round(pos.x);
             const ry = Math.round(pos.y);
@@ -3069,8 +3156,13 @@ async function bootstrap() {
       if (data.settings) state.settings = normalizeSettings(data.settings);
       if (Array.isArray(data.pets) && data.pets.length > 0) state.pets = data.pets;
       if (data.capabilities) state.capabilities = { ...state.capabilities, ...data.capabilities };
-      if (data.shortcutLabel) state.shortcutLabel = data.shortcutLabel;
+      if (typeof data.shortcutLabel === 'string' && data.shortcutLabel.trim().length > 0) {
+        state.shortcutLabel = data.shortcutLabel.trim();
+      }
       if (typeof data.isVisible === 'boolean') state.isVisible = data.isVisible;
+      if (data.powerState && typeof data.powerState === 'object') {
+        applyPowerState(data.powerState, { isBootstrap: true });
+      }
       if (data.monitors && Array.isArray(data.monitors.monitors) && data.monitors.monitors.length > 0) {
         state.monitorsInfo = data.monitors;
         if (Number.isFinite(data.monitors.scaleFactor) && data.monitors.scaleFactor > 0) {

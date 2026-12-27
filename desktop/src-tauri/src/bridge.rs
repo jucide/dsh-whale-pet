@@ -1,7 +1,7 @@
 use crate::models::{
     append_desktop_log, atomic_write_private_file, now_epoch_secs, unique_suffix, ApprovalSource,
     BridgeStatePayload, DshBridgeSnapshot, EscalationPayload, PendingApprovalRequest, PetSettings,
-    QuickChatResult, RuntimeConfig, SessionActivity, SessionStatus,
+    PowerStatePayload, QuickChatResult, RuntimeConfig, SessionActivity, SessionStatus,
 };
 use crate::platform;
 use std::collections::{HashMap, HashSet};
@@ -791,6 +791,19 @@ impl BridgeService {
         }
     }
 
+    pub fn power_state(&self) -> PowerStatePayload {
+        self.inner
+            .lock()
+            .map(|g| PowerStatePayload {
+                paused: g.paused,
+                low_power_mode: g.effective_low_power(),
+            })
+            .unwrap_or(PowerStatePayload {
+                paused: false,
+                low_power_mode: false,
+            })
+    }
+
     pub fn request_refresh(&self) {
         self.force_poll.store(true, Ordering::Release);
         self.notify_poll();
@@ -860,6 +873,7 @@ impl BridgeService {
     }
 
     pub fn start(self: &Arc<Self>) {
+        self.sync_battery_saver();
         self.spawn_push_server();
         self.spawn_poll_loop();
         self.spawn_cache_flusher();
@@ -2018,7 +2032,7 @@ impl BridgeService {
 
     pub fn simulate_approval(&self) {
         let suffix = unique_suffix();
-        let short = &suffix[..suffix.len().min(6)];
+        let short = &suffix[suffix.len().saturating_sub(8)..];
         let payload = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
@@ -2457,5 +2471,69 @@ mod tests {
             .iter()
             .all(|a| a.source == ApprovalSource::Demo));
         assert_eq!(s3.pending_approvals.len(), 1);
+    }
+
+    #[test]
+    fn power_state_reports_paused_and_effective_low_power() {
+        let svc = BridgeService::new(&RuntimeConfig {
+            bridge_port: 47829,
+            push_port: 0,
+            parent_pid: 0,
+            bridge_token: "pwr-tok".to_string(),
+        });
+        assert_eq!(
+            svc.power_state(),
+            PowerStatePayload {
+                paused: false,
+                low_power_mode: false,
+            }
+        );
+
+        svc.set_power_state(false, true);
+        assert_eq!(
+            svc.power_state(),
+            PowerStatePayload {
+                paused: false,
+                low_power_mode: true,
+            }
+        );
+
+        svc.set_power_state(true, false);
+        assert_eq!(
+            svc.power_state(),
+            PowerStatePayload {
+                paused: true,
+                low_power_mode: false,
+            }
+        );
+
+        {
+            let mut g = svc.inner.lock().unwrap();
+            g.battery_saver = true;
+        }
+        assert_eq!(
+            svc.power_state(),
+            PowerStatePayload {
+                paused: true,
+                low_power_mode: true,
+            }
+        );
+    }
+
+    #[test]
+    fn simulate_approval_generates_unique_demo_ids() {
+        let svc = BridgeService::new(&RuntimeConfig {
+            bridge_port: 47829,
+            push_port: 0,
+            parent_pid: 0,
+            bridge_token: "sim-tok".to_string(),
+        });
+        svc.simulate_approval();
+        let first_id = svc.snapshot().pending_approvals[0].id.clone();
+        svc.simulate_approval();
+        let second_id = svc.snapshot().pending_approvals[0].id.clone();
+        assert!(first_id.starts_with("demo-"));
+        assert!(second_id.starts_with("demo-"));
+        assert_ne!(first_id, second_id);
     }
 }

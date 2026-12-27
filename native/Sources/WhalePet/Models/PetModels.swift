@@ -110,7 +110,8 @@ struct LocalPetManifest: Codable {
 // MARK: - Private Atomic File Writer (0700 dir + 0600 O_CREAT|O_EXCL temp + rename)
 
 enum AtomicPrivateFile {
-    static func write(_ data: Data, to targetURL: URL, directory: URL) {
+    @discardableResult
+    static func write(_ data: Data, to targetURL: URL, directory: URL) -> Bool {
         let fm = FileManager.default
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
         _ = chmod(directory.path, 0o700)
@@ -118,7 +119,7 @@ enum AtomicPrivateFile {
         let tmpName = ".\(targetURL.lastPathComponent).tmp-\(getpid())-\(UUID().uuidString.prefix(8))"
         let tmpURL = directory.appendingPathComponent(tmpName)
         let fd = Darwin.open(tmpURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return false }
 
         var writeOK = true
         data.withUnsafeBytes { rawBuf in
@@ -132,6 +133,10 @@ enum AtomicPrivateFile {
                     writeOK = false
                     break
                 }
+                if written == 0 {
+                    writeOK = false
+                    break
+                }
                 offset += written
                 remaining -= written
             }
@@ -139,15 +144,16 @@ enum AtomicPrivateFile {
         if writeOK {
             _ = fsync(fd)
         }
-        Darwin.close(fd)
+        let closeResult = Darwin.close(fd)
+        let closeOK = (closeResult == 0) || (errno == EINTR)
 
-        if writeOK {
-            if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
-                _ = Darwin.unlink(tmpURL.path)
+        if writeOK && closeOK {
+            if Darwin.rename(tmpURL.path, targetURL.path) == 0 {
+                return true
             }
-        } else {
-            _ = Darwin.unlink(tmpURL.path)
         }
+        _ = Darwin.unlink(tmpURL.path)
+        return false
     }
 }
 
@@ -168,16 +174,18 @@ private final class PetSettingsStore: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             if self.lastSavedData == data { return }
-            AtomicPrivateFile.write(data, to: target, directory: directory)
-            self.lastSavedData = data
+            if AtomicPrivateFile.write(data, to: target, directory: directory) {
+                self.lastSavedData = data
+            }
         }
     }
 
     func saveSync(_ data: Data, target: URL, directory: URL) {
         queue.sync {
             if self.lastSavedData == data { return }
-            AtomicPrivateFile.write(data, to: target, directory: directory)
-            self.lastSavedData = data
+            if AtomicPrivateFile.write(data, to: target, directory: directory) {
+                self.lastSavedData = data
+            }
         }
     }
 }
@@ -207,6 +215,13 @@ enum StashedEdge: String, Codable {
 struct DisplayPosition: Codable, Equatable {
     var centerX: Double
     var centerY: Double
+}
+
+private struct DynamicCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
 }
 
 struct PetSettings: Codable, Equatable {
@@ -249,7 +264,17 @@ struct PetSettings: Codable, Equatable {
         hasSeenWelcome = (try? c.decodeIfPresent(Bool.self, forKey: .hasSeenWelcome)) ?? d.hasSeenWelcome
         stashedEdge = (try? c.decodeIfPresent(StashedEdge.self, forKey: .stashedEdge)) ?? d.stashedEdge
         lastDisplayKey = (try? c.decodeIfPresent(String.self, forKey: .lastDisplayKey)) ?? d.lastDisplayKey
-        positionsByDisplay = (try? c.decodeIfPresent([String: DisplayPosition].self, forKey: .positionsByDisplay)) ?? d.positionsByDisplay
+        if let posContainer = try? c.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: .positionsByDisplay) {
+            var decodedPositions: [String: DisplayPosition] = [:]
+            for key in posContainer.allKeys {
+                if let pos = try? posContainer.decode(DisplayPosition.self, forKey: key) {
+                    decodedPositions[key.stringValue] = pos
+                }
+            }
+            positionsByDisplay = decodedPositions
+        } else {
+            positionsByDisplay = d.positionsByDisplay
+        }
         sanitize()
     }
 
@@ -269,7 +294,7 @@ struct PetSettings: Codable, Equatable {
             glassTintOpacity = 0.24
         }
 
-        if pureMiniMode {
+        if pureMiniMode || !edgeStashEnabled {
             stashedEdge = nil
         }
 
@@ -292,7 +317,11 @@ struct PetSettings: Codable, Equatable {
     }
 
     static var settingsDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".dsh/whale-pet", isDirectory: true)
+        if let raw = ProcessInfo.processInfo.environment["DSH_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return URL(fileURLWithPath: raw, isDirectory: true).appendingPathComponent("whale-pet", isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".dsh/whale-pet", isDirectory: true)
     }
 
     static var customPetsDirectory: URL {

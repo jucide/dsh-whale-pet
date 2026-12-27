@@ -216,18 +216,22 @@ final class PetOverlayController: ObservableObject {
             if !suppressSettingsSave {
                 scheduleDebouncedSettingsSave()
             }
+            var clearedStashForPureMini = false
             if settings.pureMiniMode && settings.stashedEdge != nil {
                 settings.stashedEdge = nil
-                return
+                clearedStashForPureMini = true
             }
             if !settings.edgeStashEnabled && settings.stashedEdge != nil {
                 unstashFromEdge()
             }
-            if oldValue.mascotWidthPx != settings.mascotWidthPx || oldValue.pureMiniMode != settings.pureMiniMode {
+            if oldValue.mascotWidthPx != settings.mascotWidthPx
+                || oldValue.pureMiniMode != settings.pureMiniMode
+                || clearedStashForPureMini {
                 if let edge = settings.stashedEdge {
                     snapStashedEdgeToCurrentScreen(edge)
                 } else {
                     clampPanelToVisibleScreen()
+                    persistCurrentPosition()
                 }
             }
             if !settings.autoHidePillWhenFar && isPointerNearPet {
@@ -282,6 +286,7 @@ final class PetOverlayController: ObservableObject {
         didSet {
             if oldValue != isContextMenuOpen {
                 syncOutsideClickMonitors()
+                refreshAnimationLoop(force: false)
             }
         }
     }
@@ -302,6 +307,7 @@ final class PetOverlayController: ObservableObject {
     @Published var quickChatFocusToken: Int = 0
     @Published var isOverlayVisible: Bool = true
     @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Published private(set) var isPowerPaused: Bool = false
 
     var interactiveRects: [String: CGRect] = [:]
 
@@ -335,7 +341,7 @@ final class PetOverlayController: ObservableObject {
         isDisplayAsleep || isSystemAsleep || isSessionInactive || isScreenLocked
     }
 
-    private var isPowerPaused: Bool {
+    private var shouldPowerPause: Bool {
         isDeviceInactiveOrLocked || isPanelOccluded
     }
 
@@ -702,10 +708,14 @@ final class PetOverlayController: ObservableObject {
         let bridgePaused = isDeviceInactiveOrLocked || (settings.visibilityMode == .hidden)
         bridge.setPowerState(paused: bridgePaused, lowPowerMode: isLowPowerMode)
 
-        let uiPaused = isPowerPaused || !isOverlayVisible
+        let uiPaused = shouldPowerPause || !isOverlayVisible
+        if isPowerPaused != uiPaused {
+            isPowerPaused = uiPaused
+        }
         if uiPaused {
             cancelActiveDragIfNeeded()
             isHoveringPet = false
+            if isFileDropTargeted { isFileDropTargeted = false }
             frameTimer?.invalidate(); frameTimer = nil
             momentumTimer?.invalidate(); momentumTimer = nil
             overrideResetTimer?.invalidate(); overrideResetTimer = nil
@@ -757,11 +767,13 @@ final class PetOverlayController: ObservableObject {
         defer { isReconcilingVisibility = wasReconciling }
 
         if isOverlayVisible { isOverlayVisible = false }
+        if !isPowerPaused { isPowerPaused = true }
         if persistHiddenMode && settings.visibilityMode == .always {
             settings.visibilityMode = .hidden
         }
         cancelActiveDragIfNeeded()
         isHoveringPet = false
+        if isFileDropTargeted { isFileDropTargeted = false }
         if isContextMenuOpen { isContextMenuOpen = false }
         if isQuickChatOpen { isQuickChatOpen = false }
         if isActivityStackOpen { isActivityStackOpen = false }
@@ -1339,10 +1351,16 @@ final class PetOverlayController: ObservableObject {
         let full = screen.frame
         let bounds = panelBounds(for: screen)
         let mascotRect = mascotFrameInPanel()
+        let clampedY = max(bounds.minY, min(bounds.maxY, panel.frame.origin.y))
+        if hasAdjacentScreen(on: edge, of: screen, atY: clampedY + mascotRect.midY) {
+            settings.stashedEdge = nil
+            clampPanelToVisibleScreen()
+            persistCurrentPosition()
+            return
+        }
         let targetX: CGFloat = (edge == .left)
             ? (full.minX - mascotRect.minX - mascotRect.width * 0.48)
             : (full.maxX - mascotRect.maxX + mascotRect.width * 0.48)
-        let clampedY = max(bounds.minY, min(bounds.maxY, panel.frame.origin.y))
         panel.setFrameOrigin(CGPoint(x: targetX, y: clampedY))
     }
 
@@ -1597,7 +1615,7 @@ final class PetOverlayController: ObservableObject {
     private func syncCelebrationStateIfNeeded() {
         let agg = bridge.aggregatePetState
         if agg == .review || agg == .failed {
-            if lastCelebrationState != agg {
+            if lastCelebrationState != agg || (!celebrationExpired && celebrationLimitTimer == nil) {
                 resetCelebrationWindow(for: agg)
             }
         } else if lastCelebrationState != nil {
@@ -1806,7 +1824,7 @@ final class PetOverlayController: ObservableObject {
             let inMenu = interactiveRects["context-menu"]?.insetBy(dx: -4, dy: -4).contains(localPt) ?? false
             let inMascot = interactiveRects["pet-mascot"]?.contains(localPt) ?? false
             let inPureMiniPill = settings.pureMiniMode && (interactiveRects["mini-pill"]?.contains(localPt) ?? false)
-            if !inMenu && !(event.type == .rightMouseDown && (inMascot || inPureMiniPill)) {
+            if !inMenu && !(inMascot || inPureMiniPill) {
                 isContextMenuOpen = false
             }
         }
@@ -1936,23 +1954,12 @@ final class PetOverlayController: ObservableObject {
             }
         }
 
-        if !force && state == .idle && currentGazeCell != nil && key == currentLoopKey {
-            frameTimer?.invalidate()
-            frameTimer = nil
-            return
-        }
+        currentGazeCell = nil
+
         if !force && key == currentLoopKey && frameTimer != nil { return }
         currentLoopKey = key
         frameSequence = frames
         frameIndex = 0
-        if currentGazeCell != nil && state == .idle && directionalDragHeading == nil {
-            if let g = currentGazeCell {
-                spritePresenter.update(image: SpriteSheetCache.shared.cellImage(for: pet, row: g.row, col: g.col))
-            }
-            frameTimer?.invalidate()
-            frameTimer = nil
-            return
-        }
         scheduleNextFrame()
     }
 

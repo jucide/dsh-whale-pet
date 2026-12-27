@@ -528,6 +528,352 @@ def strip_js_comments(src: str) -> str:
     return "".join(out)
 
 
+def strip_js_comments_and_literals(src: str) -> str:
+    """Strip JS comments, string literals, regex literals, and template literal static text while preserving ${...} code."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    template_brace_stack: list[int] = []
+    last_sig_char = ""
+    last_ident = ""
+
+    def can_start_regex() -> bool:
+        if not last_sig_char:
+            return True
+        if last_sig_char in "([{,;:=!&|?+-*%<>~^":
+            return True
+        if last_ident in _JS_REGEX_PREFIX_KEYWORDS:
+            return True
+        return False
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        # Resume template literal text after closing brace of ${...}.
+        if template_brace_stack and ch == "}" and template_brace_stack[-1] == 0:
+            template_brace_stack.pop()
+            out.append(" ")
+            i += 1
+            while i < n:
+                tch = src[i]
+                if tch == "\\":
+                    i += 2
+                    continue
+                if tch == "`":
+                    out.append(" ")
+                    i += 1
+                    last_sig_char = "`"
+                    last_ident = ""
+                    break
+                if tch == "$" and i + 1 < n and src[i + 1] == "{":
+                    out.append(" ")
+                    i += 2
+                    template_brace_stack.append(0)
+                    last_sig_char = "{"
+                    last_ident = ""
+                    break
+                if tch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+
+        # Line comment
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # Block comment
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    i += 2
+                    break
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            out.append(" ")
+            continue
+        # Regex literal
+        if ch == "/" and can_start_regex():
+            out.append(" / / ")
+            i += 1
+            in_class = False
+            while i < n:
+                rch = src[i]
+                if rch == "\\":
+                    i += 2
+                    continue
+                if rch == "[":
+                    in_class = True
+                elif rch == "]":
+                    in_class = False
+                elif rch == "/" and not in_class:
+                    i += 1
+                    while i < n and src[i].isalpha():
+                        i += 1
+                    break
+                i += 1
+            last_sig_char = "/"
+            last_ident = ""
+            continue
+        # Single / double quoted strings
+        if ch in ("'", '"'):
+            quote = ch
+            out.append('""')
+            i += 1
+            while i < n:
+                sch = src[i]
+                if sch == "\\":
+                    i += 2
+                    continue
+                if sch == quote:
+                    i += 1
+                    break
+                if sch == "\n":
+                    out.append("\n")
+                i += 1
+            last_sig_char = quote
+            last_ident = ""
+            continue
+        # Template literal
+        if ch == "`":
+            out.append(" ")
+            i += 1
+            while i < n:
+                tch = src[i]
+                if tch == "\\":
+                    i += 2
+                    continue
+                if tch == "`":
+                    out.append(" ")
+                    i += 1
+                    last_sig_char = "`"
+                    last_ident = ""
+                    break
+                if tch == "$" and i + 1 < n and src[i + 1] == "{":
+                    out.append(" ")
+                    i += 2
+                    template_brace_stack.append(0)
+                    last_sig_char = "{"
+                    last_ident = ""
+                    break
+                if tch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+
+        if template_brace_stack:
+            if ch == "{":
+                template_brace_stack[-1] += 1
+            elif ch == "}":
+                template_brace_stack[-1] -= 1
+
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            while i < n and (src[i].isalnum() or src[i] in ("_", "$")):
+                i += 1
+            ident = src[start:i]
+            out.append(ident)
+            last_sig_char = ident[-1]
+            last_ident = ident
+            continue
+
+        out.append(ch)
+        if not ch.isspace():
+            last_sig_char = ch
+            last_ident = ""
+        i += 1
+
+    return "".join(out)
+
+
+def extract_js_exports(code_no_literals: str) -> set[str]:
+    """Extract named ES module exports from literal-stripped JS source."""
+    exports: set[str] = set()
+    for m in re.finditer(
+        r"\bexport\s+(?:const|let|var|class|(?:async\s+)?function)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b",
+        code_no_literals,
+    ):
+        exports.add(m.group(1))
+    for m in re.finditer(r"\bexport\s*\{([^}]*)\}", code_no_literals):
+        for raw_spec in m.group(1).split(","):
+            spec = raw_spec.strip()
+            if not spec:
+                continue
+            as_match = re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$", spec)
+            if as_match:
+                exports.add(as_match.group(1))
+            elif re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", spec):
+                exports.add(spec)
+    return exports
+
+
+def extract_js_imports(stripped_src: str) -> tuple[set[str], list[tuple[str, list[str]]]]:
+    """Extract (local_imported_names, [(module_spec, [exported_names...])]) from comment-stripped JS."""
+    local_names: set[str] = set()
+    named_imports: list[tuple[str, list[str]]] = []
+    import_stmt_re = re.compile(
+        r"""\bimport\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?"""
+    )
+    for m in import_stmt_re.finditer(stripped_src):
+        clause = m.group(1).strip()
+        spec = m.group(2)
+        exported_from_mod: list[str] = []
+
+        brace_m = re.search(r"\{([\s\S]*?)\}", clause)
+        if brace_m:
+            for raw_item in brace_m.group(1).split(","):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                as_m = re.match(
+                    r"^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$",
+                    item,
+                )
+                if as_m:
+                    exported_from_mod.append(as_m.group(1))
+                    local_names.add(as_m.group(2))
+                elif re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", item):
+                    exported_from_mod.append(item)
+                    local_names.add(item)
+            prefix = clause[:brace_m.start()].strip().rstrip(",").strip()
+            if prefix and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", prefix):
+                local_names.add(prefix)
+        else:
+            ns_m = re.match(r"^\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$", clause)
+            if ns_m:
+                local_names.add(ns_m.group(1))
+            elif re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", clause):
+                local_names.add(clause)
+
+        if exported_from_mod:
+            named_imports.append((spec, exported_from_mod))
+    return local_names, named_imports
+
+
+def extract_js_local_declarations(code_no_imports: str) -> set[str]:
+    """Extract locally declared variable/function/class names from literal- and import-stripped JS."""
+    decls: set[str] = set()
+    for m in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b",
+        code_no_imports,
+    ):
+        decls.add(m.group(1))
+    for m in re.finditer(
+        r"\b(?:const|let|var)\s*\{([^}]*)\}\s*=",
+        code_no_imports,
+    ):
+        for raw_part in m.group(1).split(","):
+            part = raw_part.strip().split("=", 1)[0].strip()
+            if not part or part.startswith("..."):
+                part = part.lstrip(".").strip()
+            if ":" in part:
+                part = part.split(":", 1)[1].strip()
+            if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", part):
+                decls.add(part)
+    for m in re.finditer(
+        r"\b(?:const|let|var)\s*\[([^\]]*)\]\s*=",
+        code_no_imports,
+    ):
+        for raw_part in m.group(1).split(","):
+            part = raw_part.strip().split("=", 1)[0].strip().lstrip(".").strip()
+            if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", part):
+                decls.add(part)
+    for m in re.finditer(
+        r"\b(?:async\s+)?function\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(",
+        code_no_imports,
+    ):
+        decls.add(m.group(1))
+    for m in re.finditer(r"\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)\b", code_no_imports):
+        decls.add(m.group(1))
+    return decls
+
+
+def find_unimported_sibling_references(
+    js_files: list[Path],
+    js_stripped_by_file: dict[Path, str],
+) -> tuple[list[str], list[str], int]:
+    """Verify sibling named imports exist and no file references unimported sibling-exported symbols."""
+    code_no_lit_by_file: dict[Path, str] = {
+        jf: strip_js_comments_and_literals(jf.read_text(encoding="utf-8"))
+        for jf in js_files
+    }
+    exports_by_name: dict[str, set[str]] = {
+        jf.name: extract_js_exports(code_no_lit_by_file[jf])
+        for jf in js_files
+    }
+    symbol_owners: dict[str, set[str]] = {}
+    for fname, syms in exports_by_name.items():
+        for sym in syms:
+            symbol_owners.setdefault(sym, set()).add(fname)
+
+    invalid_named_imports: list[str] = []
+    unimported_refs: list[str] = []
+    checked_named_imports = 0
+
+    import_strip_re = re.compile(r"""\bimport\s+[\s\S]*?\s+from\s+""\s*;?""")
+    export_from_strip_re = re.compile(r"""\bexport\s+\{[^}]*\}\s+from\s+""\s*;?""")
+
+    for jf in js_files:
+        stripped_src = js_stripped_by_file[jf]
+        code_no_lit = code_no_lit_by_file[jf]
+        imported_locals, named_imports = extract_js_imports(stripped_src)
+
+        for mod_spec, exported_names in named_imports:
+            if not mod_spec.startswith("."):
+                continue
+            target = (jf.parent / mod_spec).resolve()
+            target_exports = exports_by_name.get(target.name)
+            if target_exports is None:
+                continue
+            for sym in exported_names:
+                checked_named_imports += 1
+                if sym not in target_exports:
+                    invalid_named_imports.append(
+                        f"{jf.name} imports '{sym}' from '{mod_spec}' (not exported by {target.name})"
+                    )
+
+        code_body = import_strip_re.sub(lambda m: "\n" * m.group(0).count("\n") or " ", code_no_lit)
+        code_body = export_from_strip_re.sub(lambda m: "\n" * m.group(0).count("\n") or " ", code_body)
+        local_decls = extract_js_local_declarations(code_body)
+        known_bindings = imported_locals | local_decls | exports_by_name[jf.name]
+
+        reported_for_file: set[str] = set()
+        body_len = len(code_body)
+        for m in re.finditer(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", code_body):
+            ident = m.group(1)
+            if ident in known_bindings or ident in reported_for_file:
+                continue
+            owners = symbol_owners.get(ident)
+            if not owners or jf.name in owners:
+                continue
+
+            # Skip property access (`obj.ident` / `obj?.ident`, but NOT spread `...ident`).
+            p = m.start() - 1
+            while p >= 0 and code_body[p].isspace():
+                p -= 1
+            if p >= 0 and code_body[p] == "." and not (p >= 2 and code_body[p - 2:p + 1] == "..."):
+                continue
+
+            # Skip non-shorthand object property keys (`{ ident: value }` / `, ident: value`).
+            q = m.end()
+            while q < body_len and code_body[q].isspace():
+                q += 1
+            if p >= 0 and code_body[p] in "{," and q < body_len and code_body[q] == ":":
+                continue
+
+            reported_for_file.add(ident)
+            line_no = code_body.count("\n", 0, m.start()) + 1
+            unimported_refs.append(
+                f"{jf.name}:{line_no} references '{ident}' (exported by {', '.join(sorted(owners))}) without importing or declaring it"
+            )
+
+    return invalid_named_imports, unimported_refs, checked_named_imports
+
+
 def check_rust_delimiters(path: Path) -> tuple[bool, str]:
     stripped = strip_rust_comments_and_strings(path.read_text(encoding="utf-8"))
     if "UNCLOSED_RAW_STRING" in stripped:
@@ -1320,6 +1666,20 @@ def main() -> int:
         "All relative ES module imports in desktop/ui/js/*.js resolve on disk",
         total_imports > 0 and not missing_imports,
         f"{total_imports} imports" if not missing_imports else f"missing/escaped={missing_imports}",
+    )
+
+    invalid_named_imports, unimported_refs, checked_named_imports = find_unimported_sibling_references(
+        js_files, js_stripped_by_file
+    )
+    check(
+        "All named ES module imports in desktop/ui/js/*.js exist in target sibling exports",
+        checked_named_imports > 0 and not invalid_named_imports,
+        f"{checked_named_imports} bindings" if not invalid_named_imports else "; ".join(invalid_named_imports),
+    )
+    check(
+        "No desktop/ui/js/*.js file references unimported sibling-exported symbols",
+        not unimported_refs,
+        "clean" if not unimported_refs else "; ".join(unimported_refs),
     )
 
     # HTML id vs document.getElementById cross-check + DOM XSS sink ban

@@ -103,6 +103,7 @@ struct SessionActivity: Identifiable, Codable, Equatable {
     }
 
     var relativeTimeText: String {
+        guard updatedAt != .distantPast, updatedAt.timeIntervalSince1970 > 0 else { return "刚刚" }
         let raw = Date().timeIntervalSince(updatedAt)
         guard raw.isFinite else { return "刚刚" }
         let clamped = min(max(0.0, raw), Double(Int.max / 2))

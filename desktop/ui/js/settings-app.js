@@ -69,6 +69,7 @@ const state = {
   prevPureMiniMode: DEFAULT_SETTINGS.pureMiniMode,
   prevPetsKey: '',
   hoverTimers: new Set(),
+  confirmDeleteTimers: new Set(),
 };
 
 function petsKey(pets) {
@@ -96,9 +97,32 @@ function reconcilePetCache(prevPets, nextPets) {
   }
 }
 
+function invalidateCustomPetsInCache(prevPets, nextPets) {
+  const customIds = new Set();
+  for (const pet of prevPets) {
+    if (pet && !pet.isBuiltIn && pet.id) customIds.add(pet.id);
+  }
+  for (const pet of nextPets) {
+    if (pet && !pet.isBuiltIn && pet.id) customIds.add(pet.id);
+  }
+  for (const id of customIds) {
+    spriteCache.invalidatePet(id);
+  }
+  return customIds.size > 0;
+}
+
 function clearHoverTimers() {
-  for (const id of state.hoverTimers) clearInterval(id);
+  for (const stop of Array.from(state.hoverTimers)) {
+    stop();
+  }
   state.hoverTimers.clear();
+}
+
+function clearDeleteConfirmTimers() {
+  for (const disarm of Array.from(state.confirmDeleteTimers)) {
+    disarm();
+  }
+  state.confirmDeleteTimers.clear();
 }
 
 function showImportStatus(okMsg = null, errMsg = null) {
@@ -255,6 +279,7 @@ function renderPetGallery() {
   state.prevPureMiniMode = state.settings.pureMiniMode;
   state.prevPetsKey = petsKey(state.pets);
   clearHoverTimers();
+  clearDeleteConfirmTimers();
   el.petGrid.textContent = '';
 
   for (const pet of state.pets) {
@@ -295,22 +320,29 @@ function renderPetGallery() {
 
     let hoverTimer = null;
     let frame = 0;
+    const stopHover = () => {
+      if (hoverTimer !== null) {
+        clearInterval(hoverTimer);
+        hoverTimer = null;
+      }
+      state.hoverTimers.delete(stopHover);
+    };
     wrap.addEventListener('pointerenter', () => {
-      if (hoverTimer !== null) return;
+      if (hoverTimer !== null || document.hidden) return;
       frame = 0;
       drawPreview(canvas, pet, 3, frame);
       hoverTimer = setInterval(() => {
+        if (document.hidden) {
+          stopHover();
+          return;
+        }
         frame = (frame + 1) % 4;
         drawPreview(canvas, pet, 3, frame);
       }, 180);
-      state.hoverTimers.add(hoverTimer);
+      state.hoverTimers.add(stopHover);
     });
     wrap.addEventListener('pointerleave', () => {
-      if (hoverTimer !== null) {
-        clearInterval(hoverTimer);
-        state.hoverTimers.delete(hoverTimer);
-        hoverTimer = null;
-      }
+      stopHover();
       drawPreview(canvas, pet, 0, 0);
     });
 
@@ -324,9 +356,55 @@ function renderPetGallery() {
       delBtn.setAttribute('aria-label', '删除此自定义宠物');
       delBtn.disabled = state.deletingPetIds.has(pet.id);
       delBtn.append(makeTrashSvg());
+
+      let isConfirming = false;
+      let confirmTimer = null;
+      const disarmDeleteConfirm = () => {
+        if (confirmTimer !== null) {
+          clearTimeout(confirmTimer);
+          confirmTimer = null;
+        }
+        state.confirmDeleteTimers.delete(disarmDeleteConfirm);
+        if (!isConfirming) return;
+        isConfirming = false;
+        delBtn.classList.remove('confirming');
+        delBtn.style.width = '';
+        delBtn.style.padding = '';
+        delBtn.style.borderRadius = '';
+        delBtn.style.fontSize = '';
+        delBtn.style.fontWeight = '';
+        delBtn.style.opacity = '';
+        delBtn.style.whiteSpace = '';
+        delBtn.title = '删除此自定义宠物';
+        delBtn.setAttribute('aria-label', '删除此自定义宠物');
+        delBtn.textContent = '';
+        delBtn.append(makeTrashSvg());
+      };
+
       delBtn.addEventListener('click', async (ev) => {
         ev.stopPropagation();
         if (state.deletingPetIds.has(pet.id)) return;
+        if (!isConfirming) {
+          isConfirming = true;
+          delBtn.classList.add('confirming');
+          delBtn.style.width = 'auto';
+          delBtn.style.padding = '0 7px';
+          delBtn.style.borderRadius = '999px';
+          delBtn.style.fontSize = '10.5px';
+          delBtn.style.fontWeight = '600';
+          delBtn.style.opacity = '1';
+          delBtn.style.whiteSpace = 'nowrap';
+          delBtn.title = '再次点击确认删除';
+          delBtn.setAttribute('aria-label', '再次点击确认删除');
+          delBtn.textContent = '确认？';
+          confirmTimer = setTimeout(() => {
+            confirmTimer = null;
+            disarmDeleteConfirm();
+          }, 3000);
+          state.confirmDeleteTimers.add(disarmDeleteConfirm);
+          return;
+        }
+        disarmDeleteConfirm();
         state.deletingPetIds.add(pet.id);
         delBtn.disabled = true;
         showImportStatus(null, null);
@@ -425,6 +503,12 @@ function renderControls(preserveActiveSliders = false) {
   el.toggleThrow.checked = state.settings.throwPhysicsEnabled;
   el.toggleEdgeStash.checked = state.settings.edgeStashEnabled;
   el.toggleSound.checked = state.settings.soundEffectsEnabled;
+
+  const isHiddenMode = state.settings.visibilityMode === 'hidden';
+  for (const chip of document.querySelectorAll('[data-preview]')) {
+    chip.disabled = isHiddenMode;
+    chip.title = isHiddenMode ? '已隐藏模式下暂不可预览动作' : '';
+  }
 }
 
 function renderBridgeStatus() {
@@ -550,6 +634,7 @@ function bindEvents() {
 
   for (const chip of document.querySelectorAll('[data-preview]')) {
     chip.addEventListener('click', () => {
+      if (state.settings.visibilityMode === 'hidden') return;
       const kind = chip.dataset.preview;
       if (kind === 'idle') {
         invoke('simulate_state', { status: 'idle', title: '', subtitle: '' }).catch(() => {});
@@ -580,12 +665,20 @@ function bindEvents() {
     });
   }
 
-  window.addEventListener('beforeunload', () => {
+  const flushAndReleaseOnHide = () => {
     if (state.saveTimer !== null || state.unpersistedChanges || state.pendingSave) {
       saveSettings(true, [], true);
     }
     clearHoverTimers();
+    clearDeleteConfirmTimers();
     spriteCache.clearPreviewCache();
+  };
+
+  window.addEventListener('beforeunload', flushAndReleaseOnHide);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      flushAndReleaseOnHide();
+    }
   });
 }
 
@@ -618,8 +711,10 @@ async function bindTauriEvents() {
       if (Array.isArray(event.payload) && event.payload.length > 0) {
         const nextKey = petsKey(event.payload);
         reconcilePetCache(state.pets, event.payload);
+        const invalidatedCustom = invalidateCustomPetsInCache(state.pets, event.payload);
         state.pets = event.payload;
-        if (nextKey !== state.prevPetsKey) {
+        if (nextKey !== state.prevPetsKey || invalidatedCustom) {
+          spriteCache.invalidateCanvas(el.headerCanvas);
           renderHeader();
           renderPetGallery();
         }
@@ -651,7 +746,9 @@ async function bootstrap() {
       if (data.settings) state.settings = normalizeSettings(data.settings);
       if (Array.isArray(data.pets) && data.pets.length > 0) state.pets = data.pets;
       if (data.capabilities) state.capabilities = { ...state.capabilities, ...data.capabilities };
-      if (data.shortcutLabel) state.shortcutLabel = data.shortcutLabel;
+      if (typeof data.shortcutLabel === 'string' && data.shortcutLabel.trim().length > 0) {
+        state.shortcutLabel = data.shortcutLabel.trim();
+      }
       if (Number.isFinite(data.bridgePort)) state.bridgePort = data.bridgePort;
       if (data.snapshot) {
         state.bridge = {

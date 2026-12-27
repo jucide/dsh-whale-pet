@@ -125,7 +125,14 @@ export function computeDragVelocity(samples, nowSec, scaleFactor = 1) {
   };
 }
 
-export function stepThrowPhysics(state, dt, monitor, settings, expandsUpward = true) {
+export function stepThrowPhysics(
+  state,
+  dt,
+  monitor,
+  settings,
+  expandsUpward = true,
+  canvasHeight = CANVAS_HEIGHT,
+) {
   const scale = safeScale(monitor);
   if (
     !state ||
@@ -147,7 +154,7 @@ export function stepThrowPhysics(state, dt, monitor, settings, expandsUpward = t
   }
 
   const clampedDt = Math.min(0.033, Math.max(0.004, Number.isFinite(dt) ? dt : 0.016));
-  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward);
+  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward, canvasHeight);
 
   let x = state.x + state.vx * scale * clampedDt;
   let y = state.y + state.vy * scale * clampedDt;
@@ -213,11 +220,18 @@ function hasAdjacentMonitorOnEdge(monitor, edge, monitors, mascotCenterY) {
   return false;
 }
 
-export function stashedOriginPhysical(winPosPhys, edge, monitor, settings, expandsUpward = true) {
+export function stashedOriginPhysical(
+  winPosPhys,
+  edge,
+  monitor,
+  settings,
+  expandsUpward = true,
+  canvasHeight = CANVAS_HEIGHT,
+) {
   const scale = safeScale(monitor);
   const full = monitor.full;
-  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward);
-  const anchor = mascotRectInCanvas(settings, expandsUpward);
+  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward, canvasHeight);
+  const anchor = mascotRectInCanvas(settings, expandsUpward, canvasHeight);
   const x =
     edge === 'left'
       ? full.x - anchor.left * scale - anchor.width * EDGE_STASH_HIDDEN_RATIO * scale
@@ -236,33 +250,41 @@ export function checkEdgeStashPhysical(
   settings,
   expandsUpward = true,
   monitors = null,
+  canvasHeight = CANVAS_HEIGHT,
 ) {
   if (!settings || !settings.edgeStashEnabled || settings.pureMiniMode) return null;
   if (!winPosPhys || !Number.isFinite(winPosPhys.x) || !Number.isFinite(winPosPhys.y)) return null;
   const scale = safeScale(monitor);
   const full = monitor.full;
-  const anchor = mascotRectInCanvas(settings, expandsUpward);
+  const anchor = mascotRectInCanvas(settings, expandsUpward, canvasHeight);
   const mascotCenterX = winPosPhys.x + (anchor.left + anchor.width / 2) * scale;
   const mascotCenterY = winPosPhys.y + (anchor.top + anchor.height / 2) * scale;
 
   if (mascotCenterX < full.x + EDGE_STASH_TRIGGER_PX * scale) {
     if (hasAdjacentMonitorOnEdge(monitor, 'left', monitors, mascotCenterY)) return null;
-    const pos = stashedOriginPhysical(winPosPhys, 'left', monitor, settings, expandsUpward);
+    const pos = stashedOriginPhysical(winPosPhys, 'left', monitor, settings, expandsUpward, canvasHeight);
     return { edge: 'left', x: pos.x, y: pos.y };
   }
   if (mascotCenterX > full.x + full.width - EDGE_STASH_TRIGGER_PX * scale) {
     if (hasAdjacentMonitorOnEdge(monitor, 'right', monitors, mascotCenterY)) return null;
-    const pos = stashedOriginPhysical(winPosPhys, 'right', monitor, settings, expandsUpward);
+    const pos = stashedOriginPhysical(winPosPhys, 'right', monitor, settings, expandsUpward, canvasHeight);
     return { edge: 'right', x: pos.x, y: pos.y };
   }
   return null;
 }
 
-export function unstashTargetPhysical(winPosPhys, edge, monitor, settings, expandsUpward = true) {
+export function unstashTargetPhysical(
+  winPosPhys,
+  edge,
+  monitor,
+  settings,
+  expandsUpward = true,
+  canvasHeight = CANVAS_HEIGHT,
+) {
   const scale = safeScale(monitor);
   const full = monitor.full;
-  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward);
-  const anchor = mascotRectInCanvas(settings, expandsUpward);
+  const bounds = panelBoundsPhysical(monitor, settings, expandsUpward, canvasHeight);
+  const anchor = mascotRectInCanvas(settings, expandsUpward, canvasHeight);
   const x =
     edge === 'left'
       ? full.x - anchor.left * scale + UNSTASH_INSET_PX * scale
@@ -272,7 +294,7 @@ export function unstashTargetPhysical(winPosPhys, edge, monitor, settings, expan
   return { x, y };
 }
 
-export function defaultSpawnOriginPhysical(monitor, settings) {
+export function defaultSpawnOriginPhysical(monitor, settings, canvasHeight = CANVAS_HEIGHT) {
   const scale = safeScale(monitor);
   const work = monitor.workArea || monitor.full;
   const width =
@@ -280,7 +302,7 @@ export function defaultSpawnOriginPhysical(monitor, settings) {
       ? settings.mascotWidthPx
       : 112;
   const height = mascotHeightPx(width);
-  const anchor = mascotRectInCanvas(settings, true);
+  const anchor = mascotRectInCanvas(settings, true, canvasHeight);
   const mascotLeft = work.x + work.width - (width + 180) * scale;
   const mascotTop = work.y + work.height - (height + 36) * scale;
   return {

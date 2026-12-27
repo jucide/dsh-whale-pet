@@ -8,9 +8,12 @@ const POP_COOLDOWN_MS = 80;
 
 let audioCtx = null;
 let resumePromise = null;
+let resumeStartedAt = 0;
 let activeTones = 0;
 let suspendTimer = null;
-let gestureWarmupBound = false;
+let gestureWarmupAttached = false;
+let audioUnlocked = false;
+let detachGestureWarmup = null;
 const lastCueAt = new Map();
 
 function nowMs() {
@@ -54,8 +57,11 @@ function ensureContext() {
   if (audioCtx && audioCtx.state === 'closed') {
     audioCtx = null;
     resumePromise = null;
+    resumeStartedAt = 0;
     activeTones = 0;
+    audioUnlocked = false;
     cancelIdleSuspend();
+    warmUpAudioOnGesture();
   }
   if (!audioCtx) {
     try {
@@ -67,14 +73,43 @@ function ensureContext() {
   return audioCtx;
 }
 
-function resumeContext(ctx) {
-  if (ctx.state === 'running') return Promise.resolve();
-  if (!resumePromise) {
-    resumePromise = Promise.resolve()
-      .then(() => ctx.resume())
+function markAudioUnlocked() {
+  audioUnlocked = true;
+  if (typeof detachGestureWarmup === 'function') {
+    detachGestureWarmup();
+  }
+}
+
+function resumeContext(ctx, { force = false } = {}) {
+  if (!ctx || ctx.state === 'running') {
+    if (ctx && ctx.state === 'running') markAudioUnlocked();
+    return Promise.resolve();
+  }
+  const stale = resumePromise !== null && nowMs() - resumeStartedAt >= RESUME_CUTOFF_MS;
+  if (!resumePromise || force || stale) {
+    resumeStartedAt = nowMs();
+    let rawPromise;
+    try {
+      // Invoke ctx.resume() synchronously to preserve user-gesture activation in Chromium/WebView2.
+      rawPromise = Promise.resolve(ctx.resume());
+    } catch (err) {
+      resumePromise = null;
+      resumeStartedAt = 0;
+      return Promise.reject(err);
+    }
+    const current = rawPromise
+      .then(() => {
+        if (audioCtx === ctx && ctx.state === 'running') {
+          markAudioUnlocked();
+        }
+      })
       .finally(() => {
-        resumePromise = null;
+        if (resumePromise === current) {
+          resumePromise = null;
+          resumeStartedAt = 0;
+        }
       });
+    resumePromise = current;
   }
   return resumePromise;
 }
@@ -85,6 +120,7 @@ function withRunningContext(fn) {
   cancelIdleSuspend();
 
   if (ctx.state === 'running') {
+    markAudioUnlocked();
     try {
       fn(ctx);
     } catch {
@@ -119,27 +155,57 @@ function withRunningContext(fn) {
 }
 
 export function warmUpAudioOnGesture() {
-  if (gestureWarmupBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+  if (
+    gestureWarmupAttached ||
+    audioUnlocked ||
+    typeof window === 'undefined' ||
+    typeof window.addEventListener !== 'function'
+  ) {
     return;
   }
-  gestureWarmupBound = true;
-  const onGesture = () => {
-    window.removeEventListener('pointerdown', onGesture, true);
-    window.removeEventListener('keydown', onGesture, true);
-    const ctx = ensureContext();
-    if (!ctx) return;
-    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
-      resumeContext(ctx)
-        .then(() => {
-          if (audioCtx === ctx && ctx.state === 'running' && activeTones === 0) {
-            scheduleIdleSuspend(ctx);
-          }
-        })
-        .catch(() => {});
-    } else if (ctx.state === 'running' && activeTones === 0) {
-      scheduleIdleSuspend(ctx);
+  gestureWarmupAttached = true;
+  const detach = () => {
+    if (!gestureWarmupAttached) return;
+    gestureWarmupAttached = false;
+    if (detachGestureWarmup === detach) {
+      detachGestureWarmup = null;
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pointerdown', onGesture, true);
+      window.removeEventListener('keydown', onGesture, true);
     }
   };
+  const onGesture = () => {
+    const ctx = ensureContext();
+    if (!ctx) return;
+    if (ctx.state === 'running') {
+      markAudioUnlocked();
+      if (activeTones === 0) {
+        scheduleIdleSuspend(ctx);
+      }
+      return;
+    }
+    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+      const p = resumeContext(ctx, { force: true });
+      if (ctx.state === 'running') {
+        markAudioUnlocked();
+        if (activeTones === 0) {
+          scheduleIdleSuspend(ctx);
+        }
+        p.catch(() => {});
+        return;
+      }
+      p.then(() => {
+        if (audioCtx === ctx && ctx.state === 'running') {
+          markAudioUnlocked();
+          if (activeTones === 0) {
+            scheduleIdleSuspend(ctx);
+          }
+        }
+      }).catch(() => {});
+    }
+  };
+  detachGestureWarmup = detach;
   window.addEventListener('pointerdown', onGesture, { capture: true, passive: true });
   window.addEventListener('keydown', onGesture, { capture: true, passive: true });
 }

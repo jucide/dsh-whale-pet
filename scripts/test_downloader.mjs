@@ -2220,6 +2220,669 @@ try {
       await closeServer(cdnServer)
     }
   })
+
+  console.log('\n== 7. Track 4 Regression Tests (CONNECT Typing, WinINet Proxy, TLS-EOF, WinLongPath, 32-bit Timer, Sums Retry) ==')
+
+  await runTest('Bug #1: openConnectTunnel types CONNECT 5xx/premature close for retry & mirror fallback while keeping 4xx non-retryable', async () => {
+    const certDir = trackedTmp('dsh-connect-err-cert-')
+    const opensslBin = resolveOpensslBin()
+    let hasOpenssl = Boolean(opensslBin)
+    if (hasOpenssl) {
+      try {
+        execFileSync(opensslBin, [
+          'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+          '-keyout', join(certDir, 'key.pem'),
+          '-out', join(certDir, 'cert.pem'),
+          '-days', '1',
+          '-subj', '/CN=connect-primary.invalid',
+          '-addext', 'subjectAltName=DNS:connect-primary.invalid,DNS:connect-mirror.invalid',
+        ], { stdio: 'ignore' })
+      } catch {
+        hasOpenssl = false
+      }
+    }
+    if (!hasOpenssl) {
+      if (process.env.CI === 'true') {
+        assert.fail('openssl is required in CI for CONNECT error typing test')
+      }
+      console.warn('    [WARN] openssl unavailable — skipping CONNECT error typing test')
+      return
+    }
+
+    const payload = Buffer.from('MZ-connect-error-typing-ok')
+    const hash = sha256Hex(payload)
+    const httpsServer = https.createServer({
+      key: readFileSync(join(certDir, 'key.pem')),
+      cert: readFileSync(join(certDir, 'cert.pem')),
+    }, (req, res) => {
+      res.writeHead(200, { 'Content-Length': payload.length })
+      res.end(payload)
+    })
+    const hs = await listenServer(httpsServer)
+
+    let mode = '503-once'
+    let connectLog = []
+    const openSockets = []
+    const tunnelToHttps = (clientSocket, head) => {
+      const targetSocket = net.connect(hs.port, '127.0.0.1', () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head.length) targetSocket.write(head)
+        targetSocket.pipe(clientSocket)
+        clientSocket.pipe(targetSocket)
+      })
+      openSockets.push(targetSocket)
+      targetSocket.on('error', () => clientSocket.destroy())
+      clientSocket.on('error', () => targetSocket.destroy())
+    }
+
+    const proxyServer = http.createServer()
+    proxyServer.on('connect', (req, clientSocket, head) => {
+      openSockets.push(clientSocket)
+      const auth = String(req.url || '')
+      connectLog.push(auth)
+      const attempt = connectLog.length
+
+      if (mode === '503-once') {
+        if (attempt === 1) {
+          clientSocket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n')
+          return
+        }
+        tunnelToHttps(clientSocket, head)
+        return
+      }
+      if (mode === 'premature-close-once') {
+        if (attempt === 1) {
+          clientSocket.destroy()
+          return
+        }
+        tunnelToHttps(clientSocket, head)
+        return
+      }
+      if (mode === 'tls-close-once') {
+        if (attempt === 1) {
+          clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n', () => {
+            clientSocket.end()
+          })
+          return
+        }
+        tunnelToHttps(clientSocket, head)
+        return
+      }
+      if (mode === '502-fallback-mirror') {
+        if (auth === 'connect-primary.invalid:443') {
+          clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+          return
+        }
+        tunnelToHttps(clientSocket, head)
+        return
+      }
+      if (mode === '407-always') {
+        clientSocket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n')
+        return
+      }
+      if (mode === '403-always') {
+        clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
+        return
+      }
+      clientSocket.destroy()
+    })
+    const ps = await listenServer(proxyServer)
+
+    const runConnectCase = async (caseMode, { withMirror = false } = {}) => {
+      mode = caseMode
+      connectLog = []
+      const pkgRoot = trackedTmp('dsh-pkg-')
+      const cacheRoot = trackedTmp(`dsh-conn-${caseMode}-`)
+      const script = `
+        import { ensureDesktopPetBinary } from ${JSON.stringify(DOWNLOADER_MODULE_URL)};
+        const events = [];
+        const res = await ensureDesktopPetBinary({
+          version: '1.1.1',
+          platform: 'win32',
+          arch: 'x64',
+          pkgRoot: ${JSON.stringify(pkgRoot)},
+          cacheRoot: ${JSON.stringify(cacheRoot)},
+          releaseBaseUrl: 'https://connect-primary.invalid',
+          officialReleaseBaseUrl: 'https://connect-primary.invalid',
+          allowHttpLoopback: false,
+          timeoutMs: 4000,
+          _retryDelayMs: 10,
+          ${withMirror ? "_fallbackMirrors: ['https://connect-mirror.invalid']," : '_fallbackMirrors: [],'}
+          checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': ${JSON.stringify(hash)} } } },
+          onDiagnostic: (ev) => events.push(ev),
+        });
+        console.log(JSON.stringify({ res, events }));
+      `
+      const { stdout } = await runNodeAsync(['--input-type=module', '-e', script], {
+        ...process.env,
+        NODE_EXTRA_CA_CERTS: join(certDir, 'cert.pem'),
+        HTTPS_PROXY: ps.url,
+        NO_PROXY: '',
+      })
+      return { ...JSON.parse(stdout.trim()), log: [...connectLog] }
+    }
+
+    try {
+      // 1) CONNECT 503 retries once and succeeds
+      const c503 = await runConnectCase('503-once')
+      assert.equal(c503.res.ok, true, `CONNECT 503 should retry and succeed: ${c503.res.error}`)
+      assert.equal(c503.log.length, 2, `Expected 2 CONNECT attempts for 503 retry, got ${c503.log.length}`)
+      assert.equal(c503.events.some((e) => e.stage === 'retry'), true)
+
+      // 2) Premature close before CONNECT headers retries once and succeeds
+      const cPremature = await runConnectCase('premature-close-once')
+      assert.equal(cPremature.res.ok, true, `CONNECT premature close should retry and succeed: ${cPremature.res.error}`)
+      assert.equal(cPremature.log.length, 2, `Expected 2 CONNECT attempts for premature close, got ${cPremature.log.length}`)
+
+      // 3) Premature close during TLS handshake retries once and succeeds
+      const cTlsClose = await runConnectCase('tls-close-once')
+      assert.equal(cTlsClose.res.ok, true, `CONNECT TLS handshake close should retry and succeed: ${cTlsClose.res.error}`)
+      assert.equal(cTlsClose.log.length, 2, `Expected 2 CONNECT attempts for TLS close, got ${cTlsClose.log.length}`)
+
+      // 4) Persistent CONNECT 502 retries primary once, then falls back to pinned mirror
+      const c502Mirror = await runConnectCase('502-fallback-mirror', { withMirror: true })
+      assert.equal(c502Mirror.res.ok, true, `CONNECT 502 should fall back to pinned mirror: ${c502Mirror.res.error}`)
+      assert.deepEqual(c502Mirror.log, [
+        'connect-primary.invalid:443',
+        'connect-primary.invalid:443',
+        'connect-mirror.invalid:443',
+      ])
+      assert.equal(c502Mirror.events.some((e) => e.stage === 'mirror-fallback'), true)
+
+      // 5) CONNECT 407 & 403 MUST NOT retry and MUST NOT fall back to mirror
+      const c407 = await runConnectCase('407-always', { withMirror: true })
+      assert.equal(c407.res.ok, false)
+      assert.deepEqual(c407.log, ['connect-primary.invalid:443'])
+
+      const c403 = await runConnectCase('403-always', { withMirror: true })
+      assert.equal(c403.res.ok, false)
+      assert.deepEqual(c403.log, ['connect-primary.invalid:443'])
+    } finally {
+      for (const s of openSockets) {
+        try { s.destroy() } catch {}
+      }
+      await closeServer(proxyServer)
+      await closeServer(httpsServer)
+    }
+  })
+
+  await runTest('Bug #2: Windows system proxy parser handles WinINet whitespace delimiters and trailing semicolons', () => {
+    // Whitespace-delimited ProxyOverride in registry text
+    const wsOverrideReg = [
+      'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    127.0.0.1:7890',
+      '    ProxyOverride    REG_SZ    localhost 127.* *.corp.local <local>',
+    ].join('\r\n')
+    const parsedWs = downloader.parseWindowsRegistryProxyOutput(wsOverrideReg)
+    assert.deepEqual(parsedWs.overrides, ['localhost', '127.*', '*.corp.local', '<local>'])
+    assert.equal(downloader.resolveWindowsSystemProxy('https://localhost/pkg', wsOverrideReg), null)
+    assert.equal(downloader.resolveWindowsSystemProxy('http://127.0.0.1:8080/pkg', wsOverrideReg), null)
+    assert.equal(downloader.resolveWindowsSystemProxy('https://api.corp.local/pkg', wsOverrideReg), null)
+    assert.equal(downloader.resolveWindowsSystemProxy('http://intranet/pkg', wsOverrideReg), null)
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/jucide/dsh-whale-pet', wsOverrideReg),
+      'http://127.0.0.1:7890',
+    )
+
+    // Pre-parsed object without `overrides` array falls back to splitting `proxyOverride` on whitespace/semicolons
+    const preParsedObj = {
+      enabled: true,
+      proxyServer: '127.0.0.1:7890',
+      proxyOverride: 'localhost *.corp.local\t<local>',
+    }
+    assert.equal(downloader.resolveWindowsSystemProxy('https://api.corp.local/pkg', preParsedObj), null)
+    assert.equal(downloader.resolveWindowsSystemProxy('http://intranet/pkg', preParsedObj), null)
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/pkg', preParsedObj),
+      'http://127.0.0.1:7890',
+    )
+
+    // Whitespace-delimited per-scheme ProxyServer (WinINet format) & spaces around '='
+    const wsPerSchemeReg = [
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    http=127.0.0.1:7890 https=127.0.0.1:7891',
+    ].join('\r\n')
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('http://example.com/a', wsPerSchemeReg),
+      'http://127.0.0.1:7890',
+    )
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/a', wsPerSchemeReg),
+      'http://127.0.0.1:7891',
+    )
+
+    const spacedEqReg = [
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    http = 127.0.0.1:7890 ; https = 127.0.0.1:7891 ;',
+    ].join('\r\n')
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('http://example.com/a', spacedEqReg),
+      'http://127.0.0.1:7890',
+    )
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/a', spacedEqReg),
+      'http://127.0.0.1:7891',
+    )
+
+    // Single-server ProxyServer with leading/trailing semicolons & whitespace
+    const trailingSemiReg = [
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    127.0.0.1:7890;',
+    ].join('\r\n')
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/a', trailingSemiReg),
+      'http://127.0.0.1:7890',
+    )
+
+    const leadingTrailingSemiUrlReg = [
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    ; http://127.0.0.1:7899 ;',
+    ].join('\r\n')
+    assert.equal(
+      downloader.resolveWindowsSystemProxy('https://github.com/a', leadingTrailingSemiUrlReg),
+      'http://127.0.0.1:7899',
+    )
+
+    const onlySemisReg = [
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    ;;;',
+    ].join('\r\n')
+    assert.equal(downloader.resolveWindowsSystemProxy('https://github.com/a', onlySemisReg), null)
+  })
+
+  await runTest('Bug #3: OFFLINE_ERROR_CODES & TRANSIENT_RETRY_CODES handle Node 22/OpenSSL 3 TLS-EOF & socket timeout codes', async () => {
+    // Part A: Real OpenSSL 3 EPROTO (plaintext middlebox response on HTTPS port) triggers offline sidecar & mirror fallback
+    const payload = Buffer.from('MZ-openssl3-eproto-fallback-ok')
+    const hash = sha256Hex(payload)
+    const eprotoSrv = net.createServer((rawSock) => {
+      rawSock.on('error', () => {})
+      rawSock.once('data', () => {
+        rawSock.end('HTTP/1.1 400 Bad Request\r\n\r\n')
+      })
+    })
+    const ep = await listenServer(eprotoSrv)
+    const goodMirror = http.createServer((req, res) => {
+      if (req.url === '/v1.1.1/whale-pet-win32-x64.exe') {
+        res.writeHead(200, { 'Content-Length': payload.length })
+        res.end(payload)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    const gm = await listenServer(goodMirror)
+    try {
+      const pkgRoot = trackedTmp('dsh-pkg-')
+      // 1) Pinned mirror fallback must engage on EPROTO
+      const rMirror = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot,
+        cacheRoot: trackedTmp('dsh-eproto-mirror-'),
+        releaseBaseUrl: `https://127.0.0.1:${ep.port}`,
+        officialReleaseBaseUrl: `https://127.0.0.1:${ep.port}`,
+        allowHttpLoopback: true,
+        timeoutMs: 4000,
+        _retryDelayMs: 10,
+        _fallbackMirrors: [gm.url],
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      assert.equal(rMirror.ok, true, `Pinned mirror fallback on EPROTO failed: ${rMirror.error}`)
+
+      // 2) Offline sidecar fallback must engage on EPROTO for unpinned cache
+      const offlineCache = trackedTmp('dsh-eproto-offline-')
+      const vDir = join(offlineCache, 'v1.1.1')
+      mkdirSync(vDir, { recursive: true })
+      const cachedBin = join(vDir, 'whale-pet-win32-x64.exe')
+      writeFileSync(cachedBin, payload)
+      writeFileSync(`${cachedBin}.sha256`, `${hash}  whale-pet-win32-x64.exe\n`)
+
+      const rOffline = await ensureDesktopPetBinary({
+        version: '1.1.1',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot,
+        cacheRoot: offlineCache,
+        releaseBaseUrl: `https://127.0.0.1:${ep.port}`,
+        officialReleaseBaseUrl: `https://127.0.0.1:${ep.port}`,
+        allowHttpLoopback: true,
+        timeoutMs: 4000,
+        _retryDelayMs: 10,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.1': {} } },
+      })
+      assert.equal(rOffline.ok, true, `Offline sidecar fallback on EPROTO failed: ${rOffline.error}`)
+      assert.equal(rOffline.source, 'cache')
+    } finally {
+      await closeServer(eprotoSrv)
+      await closeServer(goodMirror)
+    }
+
+    // Part B: Direct classifier unit assertions for all Node 22 / OpenSSL 3 codes
+    assert.equal(typeof downloader.isOfflineNetworkError, 'function')
+    assert.equal(typeof downloader.isTransientRetryableError, 'function')
+    assert.equal(typeof downloader.isMirrorFallbackEligibleError, 'function')
+
+    for (const code of [
+      'ERR_SSL_UNEXPECTED_EOF_WHILE_READING',
+      'ERR_SOCKET_CONNECTION_TIMEOUT',
+      'ERR_STREAM_PREMATURE_CLOSE',
+    ]) {
+      const err = Object.assign(new Error(`simulated ${code}`), { code })
+      assert.equal(downloader.isOfflineNetworkError(err), true, `Expected ${code} to be offline`)
+      assert.equal(downloader.isTransientRetryableError(err), true, `Expected ${code} to be transient-retryable`)
+      assert.equal(downloader.isMirrorFallbackEligibleError(err), true, `Expected ${code} to be mirror-fallback eligible`)
+    }
+    const eproto = Object.assign(new Error('TLS protocol error'), { code: 'EPROTO' })
+    assert.equal(downloader.isOfflineNetworkError(eproto), true, 'Expected EPROTO to be offline')
+    assert.equal(downloader.isMirrorFallbackEligibleError(eproto), true, 'Expected EPROTO to be mirror-fallback eligible')
+    assert.equal(downloader.isTransientRetryableError(eproto), false, 'EPROTO should not be transient-retryable')
+  })
+
+  await runTest('Bug #4: normalizeWinLongPath leaves Volume GUID paths untouched and fs syscalls keep \\\\?\\ prefix', async () => {
+    assert.equal(typeof downloader.normalizeWinLongPath, 'function')
+    assert.equal(typeof downloader.resolveSafeWindowsParentAnchor, 'function')
+
+    // Drive letter and UNC extended paths are normalized for comparison keys only
+    assert.equal(downloader.normalizeWinLongPath('\\\\?\\C:\\Users\\alice\\bin', true), 'C:\\Users\\alice\\bin')
+    assert.equal(downloader.normalizeWinLongPath('\\\\?\\d:\\deep\\path', true), 'd:\\deep\\path')
+    assert.equal(downloader.normalizeWinLongPath('\\\\?\\UNC\\server\\share\\dir', true), '\\\\server\\share\\dir')
+    assert.equal(downloader.normalizeWinLongPath('\\\\?\\unc\\server\\share\\dir', true), '\\\\server\\share\\dir')
+
+    // Volume GUID and non-drive device paths MUST NOT be stripped
+    const volPath = '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\Users\\alice\\.dsh'
+    assert.equal(downloader.normalizeWinLongPath(volPath, true), volPath)
+    const globalRootPath = '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Users'
+    assert.equal(downloader.normalizeWinLongPath(globalRootPath, true), globalRootPath)
+
+    // Non-Windows leaves path untouched
+    assert.equal(downloader.normalizeWinLongPath('\\\\?\\C:\\Users\\alice', false), '\\\\?\\C:\\Users\\alice')
+
+    // resolveSafeWindowsParentAnchor passes unstripped realpath() output directly to lstat()
+    const lstatCalls = []
+    const longRealTarget = `\\\\?\\C:\\${'a'.repeat(270)}\\.dsh`
+    const resLong = await downloader.resolveSafeWindowsParentAnchor('C:\\Users\\alice\\.dsh', true, {
+      lstatFn: async (p) => {
+        lstatCalls.push(p)
+        if (p === 'C:\\Users\\alice\\.dsh') {
+          return { isSymbolicLink: () => true, isDirectory: () => false }
+        }
+        assert.equal(p, longRealTarget, `Expected unstripped extended-length path in lstat(), got: ${p}`)
+        return { isSymbolicLink: () => false, isDirectory: () => true }
+      },
+      realpathFn: async () => longRealTarget,
+    })
+    assert.equal(resLong, 'C:\\Users\\alice\\.dsh')
+    assert.deepEqual(lstatCalls, ['C:\\Users\\alice\\.dsh', longRealTarget])
+
+    // Volume GUID junction target is also passed unstripped to lstat()
+    const volCalls = []
+    const resVol = await downloader.resolveSafeWindowsParentAnchor('C:\\Users\\alice\\.dsh', true, {
+      lstatFn: async (p) => {
+        volCalls.push(p)
+        if (p === 'C:\\Users\\alice\\.dsh') {
+          return { isSymbolicLink: () => true, isDirectory: () => false }
+        }
+        assert.equal(p, volPath, `Expected unstripped Volume GUID path in lstat(), got: ${p}`)
+        return { isSymbolicLink: () => false, isDirectory: () => true }
+      },
+      realpathFn: async () => volPath,
+    })
+    assert.equal(resVol, 'C:\\Users\\alice\\.dsh')
+    assert.deepEqual(volCalls, ['C:\\Users\\alice\\.dsh', volPath])
+
+    // On real Windows, verify extended-length \\?\ cacheRoot & pkgRoot end-to-end
+    if (process.platform === 'win32') {
+      const payload = Buffer.from('MZ-win-long-path-ok')
+      const hash = sha256Hex(payload)
+      const server = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Length': payload.length })
+        res.end(payload)
+      })
+      const { url } = await listenServer(server)
+      try {
+        const longBase = trackedTmp('dsh-win-long-')
+        const extendedCacheRoot = `\\\\?\\${resolve(longBase)}\\${'seg'.repeat(30)}\\${'sub'.repeat(30)}\\bin`
+        const resWin = await ensureDesktopPetBinary({
+          version: '1.1.1',
+          platform: 'win32',
+          arch: 'x64',
+          pkgRoot: trackedTmp('dsh-pkg-'),
+          cacheRoot: extendedCacheRoot,
+          releaseBaseUrl: url,
+          officialReleaseBaseUrl: url,
+          allowHttpLoopback: true,
+          checksumsData: { schemaVersion: 1, releases: { '1.1.1': { 'whale-pet-win32-x64.exe': hash } } },
+        })
+        assert.equal(resWin.ok, true, `Extended-length \\\\?\\ cacheRoot failed on Windows: ${resWin.error}`)
+      } finally {
+        await closeServer(server)
+      }
+    }
+  })
+
+  await runTest('Bug #5: timeoutMs > 2^31-1 does not overflow 32-bit setTimeout in waitWithSignal or waitForPromiseWithSignalAndTimeout', async () => {
+    const payload = Buffer.from('MZ-large-timeout-no-overflow')
+    const hash = sha256Hex(payload)
+    let binHits = 0
+    const server = http.createServer((req, res) => {
+      if (req.url === '/v0.0.0-overflow/SHA256SUMS.txt') {
+        res.writeHead(200)
+        res.end(`${hash}  whale-pet-win32-x64.exe\n`)
+        return
+      }
+      if (req.url === '/v0.0.0-overflow/whale-pet-win32-x64.exe') {
+        binHits++
+        const hit = binHits
+        if (hit === 2) {
+          // Hold waiter 1 open in dedup test until aborted
+          req.on('close', () => { try { res.destroy() } catch {} })
+          return
+        }
+        // Delay 60ms so an overflowed 1ms setTimeout fails deterministically!
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Length': payload.length })
+          res.end(payload)
+        }, 60)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    const { url } = await listenServer(server)
+    const overflowWarnings = []
+    const onWarning = (w) => {
+      if (w?.name === 'TimeoutOverflowWarning') overflowWarnings.push(w.message)
+    }
+    process.on('warning', onWarning)
+    try {
+      const HUGE_TIMEOUT_MS = 0x7fffffff + 60_000 // > 2^31 - 1
+
+      // Case A: waitWithSignal with >32-bit timeoutMs must wait cleanly without 1ms overflow
+      const r1 = await ensureDesktopPetBinary({
+        version: '0.0.0-overflow',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: trackedTmp('dsh-big-timeout-a-'),
+        releaseBaseUrl: url,
+        officialReleaseBaseUrl: url,
+        allowHttpLoopback: true,
+        timeoutMs: HUGE_TIMEOUT_MS,
+        checksumsData: { schemaVersion: 1, releases: { '0.0.0-overflow': { 'whale-pet-win32-x64.exe': hash } } },
+      })
+      assert.equal(r1.ok, true, `waitWithSignal overflowed on huge timeoutMs: ${r1.error}`)
+
+      // Case B: waitForPromiseWithSignalAndTimeout with >32-bit timeoutMs when joining an aborting dedup entry
+      const dedupCache = trackedTmp('dsh-big-timeout-b-')
+      const dedupOpts = {
+        version: '0.0.0-overflow',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        cacheRoot: dedupCache,
+        releaseBaseUrl: url,
+        officialReleaseBaseUrl: url,
+        allowHttpLoopback: true,
+      }
+      const ac1 = new AbortController()
+      const p1 = ensureDesktopPetBinary({ ...dedupOpts, signal: ac1.signal })
+      for (let i = 0; i < 40 && binHits < 2; i++) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      assert.equal(binHits, 2)
+      // Synchronously abort waiter 1 and immediately enqueue waiter 2 so waiter 2 hits waitForPromiseWithSignalAndTimeout
+      ac1.abort()
+      const p2 = ensureDesktopPetBinary({ ...dedupOpts, timeoutMs: HUGE_TIMEOUT_MS })
+      const [resAbort, resAfter] = await Promise.all([p1, p2])
+      assert.equal(resAbort.ok, false)
+      assert.equal(resAfter.ok, true, `waitForPromiseWithSignalAndTimeout overflowed on huge timeoutMs: ${resAfter.error}`)
+
+      // Allow warning event queue to flush
+      await new Promise((r) => setImmediate(r))
+      assert.deepEqual(overflowWarnings, [], `Unexpected TimeoutOverflowWarning(s): ${overflowWarnings.join('; ')}`)
+    } finally {
+      process.removeListener('warning', onWarning)
+      await closeServer(server)
+    }
+  })
+
+  await runTest('Bug #6: loadRemoteSumsOnce retries transient errors once while respecting signal, deadline, and error caching', async () => {
+    const payload = Buffer.from('MZ-remote-sums-retry-ok')
+    const hash = sha256Hex(payload)
+
+    let sumsMode = '503-once'
+    let sumsHits = 0
+    const server = http.createServer((req, res) => {
+      if (req.url === '/v1.1.0/SHA256SUMS.txt') {
+        sumsHits++
+        if (sumsMode === '503-once') {
+          if (sumsHits === 1) {
+            res.writeHead(503)
+            res.end('Service Unavailable')
+            return
+          }
+          res.writeHead(200)
+          res.end(`${hash}  whale-pet-win32-x64.exe\n`)
+          return
+        }
+        if (sumsMode === 'reset-once') {
+          if (sumsHits === 1) {
+            req.socket.destroy()
+            return
+          }
+          res.writeHead(200)
+          res.end(`${hash}  whale-pet-win32-x64.exe\n`)
+          return
+        }
+        if (sumsMode === '404-always') {
+          res.writeHead(404)
+          res.end('Not Found')
+          return
+        }
+        if (sumsMode === '503-always') {
+          res.writeHead(503)
+          res.end('Still Unavailable')
+          return
+        }
+      }
+      if (req.url === '/v1.1.0/whale-pet-win32-x64.exe') {
+        res.writeHead(200, { 'Content-Length': payload.length })
+        res.end(payload)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    const { url } = await listenServer(server)
+    try {
+      const baseOpts = {
+        version: '1.1.0',
+        platform: 'win32',
+        arch: 'x64',
+        pkgRoot: trackedTmp('dsh-pkg-'),
+        releaseBaseUrl: url,
+        officialReleaseBaseUrl: url,
+        allowHttpLoopback: true,
+        _retryDelayMs: 10,
+        checksumsData: { schemaVersion: 1, releases: { '1.1.0': {} } },
+      }
+
+      // 1) Transient 503 on SHA256SUMS.txt retries once and succeeds
+      sumsMode = '503-once'
+      sumsHits = 0
+      const retryEvents = []
+      const r503 = await ensureDesktopPetBinary({
+        ...baseOpts,
+        cacheRoot: trackedTmp('dsh-sums-503-'),
+        onDiagnostic: (ev) => retryEvents.push(ev),
+      })
+      assert.equal(r503.ok, true, `SHA256SUMS.txt transient 503 retry failed: ${r503.error}`)
+      assert.equal(sumsHits, 2)
+      assert.equal(retryEvents.some((e) => e.stage === 'retry' && e.detail?.assetName === 'SHA256SUMS.txt'), true)
+
+      // 2) Transient ECONNRESET on SHA256SUMS.txt retries once and succeeds
+      sumsMode = 'reset-once'
+      sumsHits = 0
+      const rReset = await ensureDesktopPetBinary({
+        ...baseOpts,
+        cacheRoot: trackedTmp('dsh-sums-reset-'),
+      })
+      assert.equal(rReset.ok, true, `SHA256SUMS.txt transient reset retry failed: ${rReset.error}`)
+      assert.equal(sumsHits, 2)
+
+      // 3) Non-transient 404 on SHA256SUMS.txt MUST NOT retry
+      sumsMode = '404-always'
+      sumsHits = 0
+      const r404 = await ensureDesktopPetBinary({
+        ...baseOpts,
+        cacheRoot: trackedTmp('dsh-sums-404-'),
+      })
+      assert.equal(r404.ok, false)
+      assert.equal(sumsHits, 1)
+
+      // 4) Persistent 503 retries once (2 total hits) then caches error across arm64->x64 candidates
+      sumsMode = '503-always'
+      sumsHits = 0
+      const r503All = await ensureDesktopPetBinary({
+        ...baseOpts,
+        arch: 'arm64',
+        cacheRoot: trackedTmp('dsh-sums-503-all-'),
+      })
+      assert.equal(r503All.ok, false)
+      assert.equal(sumsHits, 2)
+
+      // 5) Insufficient deadline skips retry
+      sumsMode = '503-once'
+      sumsHits = 0
+      const rNoBudget = await ensureDesktopPetBinary({
+        ...baseOpts,
+        cacheRoot: trackedTmp('dsh-sums-nobudget-'),
+        timeoutMs: 100,
+        _retryDelayMs: 200,
+      })
+      assert.equal(rNoBudget.ok, false)
+      assert.equal(sumsHits, 1)
+
+      // 6) AbortSignal cancels retry sleep cleanly without firing attempt 2
+      sumsMode = '503-once'
+      sumsHits = 0
+      const ac = new AbortController()
+      setTimeout(() => ac.abort(), 30)
+      const rAborted = await ensureDesktopPetBinary({
+        ...baseOpts,
+        cacheRoot: trackedTmp('dsh-sums-abort-'),
+        _retryDelayMs: 500,
+        signal: ac.signal,
+      })
+      assert.equal(rAborted.ok, false)
+      assert.match(String(rAborted.error || ''), /abort/i)
+      assert.equal(sumsHits, 1)
+    } finally {
+      await closeServer(server)
+    }
+  })
 } finally {
   for (const dir of tempDirs) {
     try { rmSync(dir, { recursive: true, force: true }) } catch {}

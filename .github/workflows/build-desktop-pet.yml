@@ -82,6 +82,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify committed macOS WhalePet.app signature & version
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict --verbose=2 native/dist/WhalePet.app
+          python3 -c "
+          import json, pathlib, plistlib
+          pkg_ver = json.loads(pathlib.Path('package.json').read_text(encoding='utf-8'))['version']
+          with pathlib.Path('native/dist/WhalePet.app/Contents/Info.plist').open('rb') as f:
+            plist_ver = plistlib.load(f)['CFBundleShortVersionString']
+          print(f'Committed macOS Info.plist version: {plist_ver} (expected {pkg_ver})')
+          assert plist_ver == pkg_ver, f'Committed WhalePet.app version mismatch: {plist_ver} != {pkg_ver}'
+          "
+
       - name: Build native Swift 6 WhalePet.app
         run: bash native/build_native.sh
 
