@@ -1358,8 +1358,22 @@ impl BridgeService {
                 g.is_connected_to_plugin = false;
                 state_changed = true;
             }
+            if g.is_client_bridge_connected {
+                g.is_client_bridge_connected = false;
+                state_changed = true;
+            }
             if g.prune_plugin_approvals() {
                 state_changed = true;
+            }
+            for s in g.sessions.iter_mut() {
+                if !s.is_welcome_card && !s.id.starts_with("demo-") && s.is_waiting_approval {
+                    s.is_waiting_approval = false;
+                    if s.status == SessionStatus::Waiting {
+                        s.status = SessionStatus::Idle;
+                        s.subtitle = "点击在 DeepSeek Harness 打开".to_string();
+                    }
+                    state_changed = true;
+                }
             }
             if state_changed {
                 Some(g.to_payload(None))
@@ -1745,19 +1759,40 @@ impl BridgeService {
             let approval_id = req.id;
             let dec = decision.to_string();
             std::thread::spawn(move || {
+                let mut post_ok_or_gone = false;
                 let body = serde_json::json!({
                     "id": approval_id,
                     "decision": dec,
                 });
                 if let Ok(bytes) = serde_json::to_vec(&body) {
-                    let _ = http_loopback_request(
+                    if let Ok((status, resp_body)) = http_loopback_request(
                         svc.bridge_port,
                         "POST",
                         "/api/approval",
                         &svc.bridge_token,
                         Some(&bytes),
                         Duration::from_secs(4),
-                    );
+                    ) {
+                        if status == 404 {
+                            post_ok_or_gone = true;
+                        } else if (200..300).contains(&status) {
+                            let ok_false = serde_json::from_slice::<serde_json::Value>(&resp_body)
+                                .ok()
+                                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                                == Some(false);
+                            if !ok_false {
+                                post_ok_or_gone = true;
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut g) = svc.inner.lock() {
+                    if post_ok_or_gone {
+                        g.recently_resolved_approvals
+                            .insert(approval_id.clone(), Instant::now());
+                    } else {
+                        g.recently_resolved_approvals.remove(&approval_id);
+                    }
                 }
                 svc.request_refresh();
             });

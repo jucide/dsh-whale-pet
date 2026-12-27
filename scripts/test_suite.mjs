@@ -341,6 +341,173 @@ const aprRes = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/approval', { id: '
 const outcome = await approvalPromise
 check('Pet approval click resolves Cordis waterfall to allowed-once', aprRes.json.ok === true && outcome === 'allowed-once', outcome)
 
+// Regression 1: Pet winning approval MUST abort downstream DSH gateway signal (so DSH UI unmounts card)
+// while keeping the caller's original exec.signal UN-ABORTED (so tool execution succeeds!)
+{
+  const execAc = new AbortController()
+  const reqObj = {
+    agent: { id: 'sess-main-1' },
+    toolName: 'plugin_manager',
+    displayReason: {
+      en: 'Allow danger-full-access for plugin_manager',
+      zh: '允许本次操作使用 danger-full-access 权限：plugin_manager install_bundle',
+    },
+    signal: execAc.signal,
+  }
+  let downstreamSignalSeen = null
+  let downstreamCancelled = false
+  let downstreamSettled = false
+  // Simulate dsh-api-remotes async queue + dsh-api-gateway startRemoteEvent() reading request.signal
+  const gatewayNext = () => new Promise((resolve, reject) => {
+    setTimeout(() => {
+      downstreamSignalSeen = reqObj.signal
+      const onCancel = () => {
+        downstreamCancelled = true
+        downstreamSettled = true
+        reject(new Error('typert gateway: Remote event was cancelled'))
+      }
+      if (downstreamSignalSeen?.aborted) {
+        onCancel()
+        return
+      }
+      downstreamSignalSeen?.addEventListener?.('abort', onCancel, { once: true })
+    }, 15)
+  })
+
+  const racePromise = approvalListeners[0](reqObj, gatewayNext)
+  await new Promise((r) => setTimeout(r, 50))
+  const st = await httpJson(TEST_BRIDGE_PORT, 'GET', '/api/state', null, AUTH_HDR)
+  const card = st.json.pendingApprovals.find((a) => a.toolName === 'plugin_manager')
+  check('Localized displayReason object extracts Chinese text (never [object Object])',
+    Boolean(card) && card.detail.includes('danger-full-access') && !card.detail.includes('[object Object]'),
+    card?.detail)
+
+  // Invalid decision must be rejected with 400 instead of silently denying the real approval!
+  const badDec = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/approval', { id: card?.id, decision: 'invalid-choice' }, AUTH_HDR)
+  check('Invalid approval decision returns 400 without silently rejecting pending request',
+    badDec.status === 400 && badDec.json.ok === false,
+    `status=${badDec.status}, body=${JSON.stringify(badDec.json)}`)
+
+  const allowRes = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/approval', { id: card?.id, decision: 'allow' }, AUTH_HDR)
+  const raceOutcome = await racePromise
+  await new Promise((r) => setTimeout(r, 40))
+
+  check('Pet allow click cancels downstream DSH gateway signal while keeping exec.signal un-aborted',
+    allowRes.json.ok === true
+      && raceOutcome === 'allowed-once'
+      && downstreamSignalSeen instanceof AbortSignal
+      && downstreamCancelled === true
+      && downstreamSettled === true
+      && execAc.signal.aborted === false,
+    `outcome=${raceOutcome}, cancelled=${downstreamCancelled}, execAborted=${execAc.signal.aborted}`)
+
+  check('Restores original request.signal after downstream gateway settles',
+    reqObj.signal === execAc.signal,
+    `restored=${reqObj.signal === execAc.signal}`)
+}
+
+// Regression 2: Ultra-fast pet resolution BEFORE dsh-api-gateway pops its async queue still delivers aborted signal
+{
+  const execAc = new AbortController()
+  const reqObj = {
+    agent: { id: 'sess-main-1' },
+    toolName: 'bash',
+    reason: '快速点击测试',
+    signal: execAc.signal,
+  }
+  let sawAlreadyAbortedAtQueuePop = false
+  const slowQueueGatewayNext = () => new Promise((resolve, reject) => {
+    setTimeout(() => {
+      sawAlreadyAbortedAtQueuePop = Boolean(reqObj.signal?.aborted)
+      reject(new Error('cancelled before delivery'))
+    }, 90)
+  })
+  const fastPromise = approvalListeners[0](reqObj, slowQueueGatewayNext)
+  await new Promise((r) => setTimeout(r, 15))
+  const stFast = await httpJson(TEST_BRIDGE_PORT, 'GET', '/api/state', null, AUTH_HDR)
+  const fastCard = stFast.json.pendingApprovals.find((a) => a.detail === '快速点击测试')
+  await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/approval', { id: fastCard?.id, decision: 'deny' }, AUTH_HDR)
+  const fastOutcome = await fastPromise
+  await new Promise((r) => setTimeout(r, 110))
+  check('Fast pet decision before gateway queue pop still surfaces aborted downstream signal',
+    fastOutcome === 'rejected' && sawAlreadyAbortedAtQueuePop === true && execAc.signal.aborted === false && reqObj.signal === execAc.signal,
+    `outcome=${fastOutcome}, abortedAtPop=${sawAlreadyAbortedAtQueuePop}, restored=${reqObj.signal === execAc.signal}`)
+}
+
+// Regression 3: When DSH native UI answers first (next() resolves), pet clears card cleanly without aborting downstream
+{
+  const execAc = new AbortController()
+  const reqObj = {
+    agent: { id: 'sess-main-1' },
+    toolName: 'edit_file',
+    reason: 'DSH 主窗口优先批准',
+    signal: execAc.signal,
+  }
+  let downstreamWasAborted = false
+  const dshUiWinsNext = () => new Promise((resolve) => {
+    const sig = reqObj.signal
+    sig?.addEventListener?.('abort', () => { downstreamWasAborted = true }, { once: true })
+    setTimeout(() => resolve('allowed-once'), 35)
+  })
+  const uiWinOutcome = await approvalListeners[0](reqObj, dshUiWinsNext)
+  await new Promise((r) => setTimeout(r, 30))
+  const stAfterUi = await httpJson(TEST_BRIDGE_PORT, 'GET', '/api/state', null, AUTH_HDR)
+  check('DSH UI answering first resolves waterfall and clears pet card without spurious downstream abort',
+    uiWinOutcome === 'allowed-once'
+      && downstreamWasAborted === false
+      && !stAfterUi.json.pendingApprovals.some((a) => a.detail === 'DSH 主窗口优先批准')
+      && reqObj.signal === execAc.signal,
+    `outcome=${uiWinOutcome}, aborted=${downstreamWasAborted}`)
+}
+
+// Regression 4: Caller exec.signal abort propagates to BOTH pet and downstream DSH gateway
+{
+  const execAc = new AbortController()
+  const reqObj = {
+    agent: { id: 'sess-main-1' },
+    toolName: 'bash',
+    reason: '任务被用户取消',
+    signal: execAc.signal,
+  }
+  let downstreamGotAbort = false
+  const waitGatewayNext = () => new Promise((resolve, reject) => {
+    reqObj.signal?.addEventListener?.('abort', () => {
+      downstreamGotAbort = true
+      reject(new Error('aborted'))
+    }, { once: true })
+  })
+  const abortPromise = approvalListeners[0](reqObj, waitGatewayNext)
+  await new Promise((r) => setTimeout(r, 25))
+  execAc.abort(new Error('user aborted run'))
+  const abortOutcome = await abortPromise
+  await new Promise((r) => setTimeout(r, 25))
+  check('Caller exec.signal abort propagates to both pet and downstream gateway',
+    abortOutcome === 'cancelled' && downstreamGotAbort === true,
+    `outcome=${abortOutcome}, downstreamAbort=${downstreamGotAbort}`)
+}
+
+// Regression 5: Frozen request object (cannot replace signal) degrades safely without TypeError
+{
+  const frozenReq = Object.freeze({
+    agent: { id: 'sess-main-1' },
+    toolName: 'bash',
+    reason: '冻结请求对象兼容测试',
+  })
+  let nextCalledForFrozen = false
+  const frozenPromise = approvalListeners[0](frozenReq, () => {
+    nextCalledForFrozen = true
+    return new Promise(() => {})
+  })
+  await new Promise((r) => setTimeout(r, 30))
+  const stFrozen = await httpJson(TEST_BRIDGE_PORT, 'GET', '/api/state', null, AUTH_HDR)
+  const frozenCard = stFrozen.json.pendingApprovals.find((a) => a.detail === '冻结请求对象兼容测试')
+  const frozenRes = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/approval', { id: frozenCard?.id, decision: 'allow' }, AUTH_HDR)
+  const frozenOutcome = await frozenPromise
+  check('Frozen request object resolves via pet cleanly without throwing TypeError or leaking zombie next()',
+    frozenRes.json.ok === true && frozenOutcome === 'allowed-once' && nextCalledForFrozen === false,
+    `outcome=${frozenOutcome}, nextCalled=${nextCalledForFrozen}`)
+}
+
 // Test zero-permission SSE session focus bridge (/dsh-whale-pet/events + POST /api/focus)
 const sseRoute = registeredRoutes.find((r) => r.path === '/dsh-whale-pet/events')
 check('Registers same-origin SSE route /dsh-whale-pet/events on webServer', Boolean(sseRoute))

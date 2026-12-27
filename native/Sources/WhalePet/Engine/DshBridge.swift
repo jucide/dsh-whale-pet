@@ -856,10 +856,16 @@ final class DshBridge: ObservableObject {
                     var httpReq = self.authenticatedRequest(url: url, method: "POST", timeout: 4.0)
                     httpReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     httpReq.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "decision": decision])
-                    if let (_, resp) = try? await self.localSession.data(for: httpReq),
-                       let http = resp as? HTTPURLResponse,
-                       (200..<300).contains(http.statusCode) || http.statusCode == 404 {
-                        postSucceededOrGone = true
+                    if let (data, resp) = try? await self.localSession.data(for: httpReq),
+                       let http = resp as? HTTPURLResponse {
+                        if http.statusCode == 404 {
+                            postSucceededOrGone = true
+                        } else if (200..<300).contains(http.statusCode) {
+                            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                            if (parsed?["ok"] as? Bool) != false {
+                                postSucceededOrGone = true
+                            }
+                        }
                     }
                 }
                 if !postSucceededOrGone {
