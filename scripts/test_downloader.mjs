@@ -792,6 +792,12 @@ try {
       'https://198.18.0.1/x',
       'https://198.51.100.1/x',
       'https://203.0.113.1/x',
+      'https://100.64.0.1/x',
+      'https://0.0.0.1/x',
+      'https://224.0.0.1/x',
+      'https://240.0.0.1/x',
+      'https://[fe80::1]/x',
+      'https://[fc00::1]/x',
       'https://0xa9fea9fe../x',
       'https://127.1../x',
       'https://0177.0.0.1../x',
@@ -1229,6 +1235,43 @@ try {
       assert.equal(connectAuthority, 'proxy-only.invalid:443')
       assert.equal(proxyBytesToTarget > 0, true, 'Expected client bytes forwarded through CONNECT proxy')
       assert.equal(proxyBytesFromTarget > 0, true, 'Expected target bytes forwarded through CONNECT proxy')
+
+      // Scheme-less HTTPS_PROXY (host:port) must also work seamlessly
+      const makeProxyScript = (cRoot) => `
+        import { ensureDesktopPetBinary } from ${JSON.stringify(join(ROOT, 'lib', 'runtime-downloader.js'))};
+        const res = await ensureDesktopPetBinary({
+          version: '1.1.0',
+          platform: 'win32',
+          arch: 'x64',
+          pkgRoot: ${JSON.stringify(pkgRoot)},
+          cacheRoot: ${JSON.stringify(cRoot)},
+          releaseBaseUrl: 'https://proxy-only.invalid',
+          officialReleaseBaseUrl: 'https://proxy-only.invalid',
+          allowHttpLoopback: false,
+          timeoutMs: 4000,
+          checksumsData: { schemaVersion: 1, releases: { '1.1.0': { 'whale-pet-win32-x64.exe': ${JSON.stringify(hash)} } } },
+        });
+        console.log(JSON.stringify(res));
+      `
+      const schemelessHostPort = `127.0.0.1:${ps.port}`
+      const { stdout: out2 } = await runNodeAsync(['--input-type=module', '-e', makeProxyScript(trackedTmp('dsh-cache-p2-'))], {
+        ...process.env,
+        NODE_EXTRA_CA_CERTS: join(certDir, 'cert.pem'),
+        HTTPS_PROXY: schemelessHostPort,
+        NO_PROXY: '1.1.1.1,*.other.invalid',
+      })
+      const parsed2 = JSON.parse(out2.trim())
+      assert.equal(parsed2.ok, true, `Scheme-less HTTPS_PROXY CONNECT failed: ${parsed2.error}`)
+
+      // NO_PROXY wildcard (*.invalid) must bypass proxy (and fail to connect directly to .invalid)
+      const { stdout: out3 } = await runNodeAsync(['--input-type=module', '-e', makeProxyScript(trackedTmp('dsh-cache-p3-'))], {
+        ...process.env,
+        NODE_EXTRA_CA_CERTS: join(certDir, 'cert.pem'),
+        HTTPS_PROXY: schemelessHostPort,
+        NO_PROXY: '*.invalid',
+      })
+      const parsed3 = JSON.parse(out3.trim())
+      assert.equal(parsed3.ok, false, 'Expected NO_PROXY=*.invalid to bypass proxy for proxy-only.invalid')
     } finally {
       for (const sock of openTunnelSockets) {
         try { sock.destroy() } catch {}

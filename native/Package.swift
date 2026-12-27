@@ -18,9 +18,7 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("Network"),
-                .linkedFramework("ImageIO"),
-                .linkedFramework("ApplicationServices"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ImageIO")
             ]
         )
     ]

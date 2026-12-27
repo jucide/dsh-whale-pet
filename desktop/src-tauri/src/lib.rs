@@ -9,34 +9,45 @@ use cursor_tracker::CursorTracker;
 use models::{
     BootstrapPayload, CapabilitiesPayload, DragStateSnapshot, DragStepResult, FileDropPayload,
     HotkeyPayload, InteractiveRect, MonitorInfo, MonitorsPayload, PetDescriptor, PetSettings,
-    PetVisibilityMode, PhysicalRectPayload, PlatformInfo, RuntimeConfig,
+    PetVisibilityMode, PhysicalRectPayload, PlatformInfo, PowerStatePayload, RuntimeConfig,
     TransientAnimationPayload, TrayActionPayload,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::ipc::Response;
 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, DragDropEvent, Emitter, Manager, Monitor, PhysicalPosition, State, WebviewUrl,
-    WebviewWindowBuilder, WindowEvent,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const TRAY_ID: &str = "whale-pet-tray";
+const MAX_WINDOW_COORD: f64 = 32_768.0;
 
 pub struct AppState {
     settings: Arc<Mutex<PetSettings>>,
+    settings_io_lock: Arc<Mutex<Option<PetSettings>>>,
+    settings_disk_dirty: Arc<AtomicBool>,
     pets: Arc<Mutex<Vec<PetDescriptor>>>,
+    pets_io_lock: Arc<Mutex<()>>,
+    settings_window_lock: Arc<Mutex<()>>,
+    tray_rebuild_pending: Arc<AtomicBool>,
+    hotkey_registered: Arc<AtomicBool>,
+    prev_foreground_hwnd: Arc<AtomicIsize>,
+    parent_pid: u32,
     bridge: Arc<BridgeService>,
     tracker: Arc<CursorTracker>,
     overlay_visible: Arc<AtomicBool>,
     welcome_just_shown: AtomicBool,
     shutdown_done: Arc<AtomicBool>,
     platform_info: PlatformInfo,
-    instance_lock: Mutex<Option<platform::SingleInstanceLock>>,
+    #[allow(dead_code)]
+    instance_lock: platform::SingleInstanceLock,
 }
 
 fn sanitize_monitor_segment(raw: &str) -> String {
@@ -128,9 +139,26 @@ fn collect_monitors_payload(app: &AppHandle, is_pure_wayland: bool) -> MonitorsP
     };
 
     let primary_mon = main_win.primary_monitor().ok().flatten();
-    let primary_id = primary_mon.as_ref().map(|m| monitor_id_for(m, 0));
-
     let available = main_win.available_monitors().unwrap_or_default();
+
+    // Match primary monitor against `available` by geometry first so unnamed monitors
+    // keep consistent indices and `is_primary` never misses.
+    let primary_id = primary_mon
+        .as_ref()
+        .and_then(|pm| {
+            available
+                .iter()
+                .enumerate()
+                .find(|(_, m)| {
+                    m.position().x == pm.position().x
+                        && m.position().y == pm.position().y
+                        && m.size().width == pm.size().width
+                        && m.size().height == pm.size().height
+                })
+                .map(|(idx, m)| monitor_id_for(m, idx))
+        })
+        .or_else(|| primary_mon.as_ref().map(|m| monitor_id_for(m, 0)));
+
     let mut monitors: Vec<MonitorInfo> = available
         .iter()
         .enumerate()
@@ -183,20 +211,124 @@ fn collect_monitors_payload(app: &AppHandle, is_pure_wayland: bool) -> MonitorsP
     }
 }
 
-fn apply_overlay_visibility(app: &AppHandle, state: &AppState, visible: bool, persist_hidden_mode: bool) {
+fn monitors_topology_signature(p: &MonitorsPayload) -> String {
+    let mut sig = format!(
+        "{:?}|{:.4}|",
+        p.active_monitor_id, p.scale_factor
+    );
+    for m in &p.monitors {
+        sig.push_str(&format!(
+            "{}:{},{}x{}:{},{},{}x{}@{:.4};",
+            m.id,
+            m.full.x,
+            m.full.y,
+            m.full.width,
+            m.full.height,
+            m.work_area.x,
+            m.work_area.y,
+            m.work_area.width,
+            m.scale_factor
+        ));
+    }
+    sig
+}
+
+fn persist_latest_settings_blocking(
+    settings_arc: &Arc<Mutex<PetSettings>>,
+    io_lock: &Arc<Mutex<Option<PetSettings>>>,
+    disk_dirty: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut last_persisted = io_lock
+        .lock()
+        .map_err(|_| "设置写入锁异常".to_string())?;
+    let latest = settings_arc
+        .lock()
+        .map_err(|_| "设置状态锁异常".to_string())?
+        .clone();
+    if last_persisted.as_ref() == Some(&latest) {
+        disk_dirty.store(false, Ordering::Release);
+        return Ok(());
+    }
+    latest.save()?;
+    *last_persisted = Some(latest);
+    disk_dirty.store(false, Ordering::Release);
+    Ok(())
+}
+
+fn spawn_persist_latest_settings(state: &AppState) {
+    let settings_arc = Arc::clone(&state.settings);
+    let io_lock = Arc::clone(&state.settings_io_lock);
+    let disk_dirty = Arc::clone(&state.settings_disk_dirty);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = persist_latest_settings_blocking(&settings_arc, &io_lock, &disk_dirty);
+    });
+}
+
+fn sync_bridge_power_for_visibility(
+    state: &AppState,
+    visible: bool,
+    mode: PetVisibilityMode,
+) {
+    let bridge_paused = !visible && mode == PetVisibilityMode::Hidden;
+    let bridge_low_power = !visible && mode == PetVisibilityMode::OnDemand;
+    state.bridge.set_power_state(bridge_paused, bridge_low_power);
+}
+
+fn apply_overlay_visibility(
+    app: &AppHandle,
+    state: &AppState,
+    visible: bool,
+    persist_hidden_mode: bool,
+) {
     let prev = state.overlay_visible.swap(visible, Ordering::SeqCst);
     state.tracker.set_overlay_visible(visible);
 
+    let (effective_mode, updated_settings) = if let Ok(mut s) = state.settings.lock() {
+        let mut dirty = false;
+        // Only persist Hidden when user was in Always mode (preserve OnDemand!).
+        if !visible && persist_hidden_mode && s.visibility_mode == PetVisibilityMode::Always {
+            s.visibility_mode = PetVisibilityMode::Hidden;
+            dirty = true;
+        } else if visible && s.visibility_mode == PetVisibilityMode::Hidden {
+            s.visibility_mode = PetVisibilityMode::Always;
+            dirty = true;
+        }
+        let mode = s.visibility_mode;
+        let updated = if dirty { Some(s.clone()) } else { None };
+        (mode, updated)
+    } else {
+        (PetVisibilityMode::Always, None)
+    };
+
+    sync_bridge_power_for_visibility(state, visible, effective_mode);
+
     if let Some(main_win) = app.get_webview_window("main") {
         if visible {
-            let _ = main_win.show();
+            #[cfg(windows)]
+            {
+                if let Ok(hwnd) = main_win.hwnd() {
+                    platform::configure_overlay_window_styles(
+                        hwnd.0 as *mut core::ffi::c_void,
+                        true,
+                    );
+                    platform::show_window_no_activate(hwnd.0 as *mut core::ffi::c_void);
+                } else {
+                    let _ = main_win.show();
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = main_win.show();
+            }
+            state.tracker.sync_ignore_cursor_on_show(&main_win);
         } else {
             let _ = main_win.hide();
         }
     }
 
     if prev != visible {
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "main",
             "whale://tray-action",
             TrayActionPayload {
                 action: "set-visible".to_string(),
@@ -206,47 +338,59 @@ fn apply_overlay_visibility(app: &AppHandle, state: &AppState, visible: bool, pe
         );
     }
 
-    let updated_settings = if let Ok(mut s) = state.settings.lock() {
-        let mut dirty = false;
-        if !visible && persist_hidden_mode && s.visibility_mode != PetVisibilityMode::Hidden {
-            s.visibility_mode = PetVisibilityMode::Hidden;
-            dirty = true;
-        } else if visible && s.visibility_mode == PetVisibilityMode::Hidden {
-            s.visibility_mode = PetVisibilityMode::Always;
-            dirty = true;
-        }
-        if dirty {
-            Some(s.clone())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    let had_settings_change = updated_settings.is_some();
     if let Some(s) = updated_settings {
-        let _ = s.save();
+        state.settings_disk_dirty.store(true, Ordering::Release);
+        spawn_persist_latest_settings(state);
         let _ = app.emit("whale://settings-updated", s);
     }
-    rebuild_tray_menu(app);
+    if prev != visible || had_settings_change {
+        rebuild_tray_menu(app);
+    }
 }
 
 fn open_or_focus_settings_window(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _lock = state
+        .settings_window_lock
+        .lock()
+        .map_err(|_| "设置窗口锁异常".to_string())?;
+
     if let Some(existing) = app.get_webview_window("settings") {
         let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        existing
+            .show()
+            .map_err(|e| format!("无法显示设置窗口: {}", e))?;
+        existing
+            .set_focus()
+            .map_err(|e| format!("无法聚焦设置窗口: {}", e))?;
         return Ok(());
     }
 
-    WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
-        .title("DeepSeek 小鲸娘 · 设置")
-        .inner_size(580.0, 640.0)
-        .min_inner_size(550.0, 580.0)
-        .resizable(true)
-        .center()
+    let mut builder =
+        WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+            .title("DeepSeek 小鲸娘 · 设置")
+            .inner_size(580.0, 640.0)
+            .min_inner_size(550.0, 580.0)
+            .resizable(true)
+            .center();
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
+        );
+    }
+    let settings_win = builder
         .build()
         .map_err(|e| format!("无法打开设置窗口: {}", e))?;
+
+    let settings_handle = settings_win.clone();
+    settings_win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = settings_handle.hide();
+        }
+    });
 
     Ok(())
 }
@@ -267,8 +411,12 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wr
         "显示迷你界面"
     };
     let toggle_item = MenuItemBuilder::with_id("toggle_mini", toggle_label).build(app)?;
-    let quick_chat_item =
-        MenuItemBuilder::with_id("quick_chat", "快捷对话 (Alt+Shift+Space)").build(app)?;
+    let quick_chat_label = if state.hotkey_registered.load(Ordering::SeqCst) {
+        format!("快捷对话 ({})", state.platform_info.hotkey_label)
+    } else {
+        "快捷对话".to_string()
+    };
+    let quick_chat_item = MenuItemBuilder::with_id("quick_chat", quick_chat_label).build(app)?;
 
     let mut skin_builder = SubmenuBuilder::new(app, "切换小鲸娘皮肤");
     for pet in &pets {
@@ -309,10 +457,24 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wr
 }
 
 pub fn rebuild_tray_menu(app: &AppHandle) {
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(menu) = build_tray_menu(app) {
-            let _ = tray.set_menu(Some(menu));
-        }
+    let state = app.state::<AppState>();
+    if state.tray_rebuild_pending.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app_clone = app.clone();
+    let pending = Arc::clone(&state.tray_rebuild_pending);
+    if app
+        .run_on_main_thread(move || {
+            pending.store(false, Ordering::Release);
+            if let Some(tray) = app_clone.tray_by_id(TRAY_ID) {
+                if let Ok(menu) = build_tray_menu(&app_clone) {
+                    let _ = tray.set_menu(Some(menu));
+                }
+            }
+        })
+        .is_err()
+    {
+        state.tray_rebuild_pending.store(false, Ordering::Release);
     }
 }
 
@@ -321,11 +483,11 @@ fn perform_shutdown(app: &AppHandle) {
     if state.shutdown_done.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _ = app.global_shortcut().unregister_all();
+    let _ = app.remove_tray_by_id(TRAY_ID);
     state.tracker.shutdown();
     state.bridge.shutdown();
-    if let Ok(mut lock) = state.instance_lock.lock() {
-        lock.take();
-    };
+    // Keep `instance_lock` held until process exit so a fast restart cannot race teardown.
 }
 
 fn handle_tray_menu_event(app: &AppHandle, id: &str) {
@@ -337,10 +499,8 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         }
         "quick_chat" => {
             apply_overlay_visibility(app, &state, true, false);
-            if let Some(main_win) = app.get_webview_window("main") {
-                let _ = main_win.set_focus();
-            }
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "main",
                 "whale://tray-action",
                 TrayActionPayload {
                     action: "quick-chat".to_string(),
@@ -351,7 +511,8 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         }
         "unstash" => {
             apply_overlay_visibility(app, &state, true, false);
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "main",
                 "whale://tray-action",
                 TrayActionPayload {
                     action: "unstash".to_string(),
@@ -372,13 +533,15 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 s.clone()
             });
             if let Some(s) = next {
-                let _ = s.save();
+                state.settings_disk_dirty.store(true, Ordering::Release);
+                spawn_persist_latest_settings(&state);
                 let _ = app.emit("whale://settings-updated", s);
             }
             apply_overlay_visibility(app, &state, true, false);
+            rebuild_tray_menu(app);
         }
         "open_dsh" => {
-            state.bridge.open_dsh(None);
+            state.bridge.open_dsh(None, Some(state.parent_pid));
         }
         "open_settings" => {
             let app_clone = app.clone();
@@ -409,11 +572,14 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 s.clone()
             });
             if let Some(s) = next {
-                let _ = s.save();
+                state.settings_disk_dirty.store(true, Ordering::Release);
+                spawn_persist_latest_settings(&state);
                 let _ = app.emit("whale://settings-updated", s);
             }
             apply_overlay_visibility(app, &state, true, false);
-            let _ = app.emit(
+            rebuild_tray_menu(app);
+            let _ = app.emit_to(
+                "main",
                 "whale://transient-animation",
                 TransientAnimationPayload {
                     state: "waving".to_string(),
@@ -425,10 +591,27 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
     }
 }
 
+fn read_cursor_for_drag(app: &AppHandle) -> Option<(f64, f64)> {
+    #[cfg(windows)]
+    {
+        platform::cursor_position_physical()
+            .map(|(x, y)| (x as f64, y as f64))
+            .or_else(|| app.cursor_position().ok().map(|p| (p.x, p.y)))
+    }
+    #[cfg(not(windows))]
+    {
+        app.cursor_position().ok().map(|p| (p.x, p.y))
+    }
+}
+
 // MARK: - 27 Tauri IPC Commands
 
 #[tauri::command]
-fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> BootstrapPayload {
+fn get_bootstrap_state(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> BootstrapPayload {
     let settings = state
         .settings
         .lock()
@@ -445,13 +628,24 @@ fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> BootstrapP
         platform: state.platform_info.os.clone(),
     };
 
-    let welcome_just_shown = state.welcome_just_shown.swap(false, Ordering::SeqCst);
+    // Only the "main" overlay window consumes the first-run welcome card trigger.
+    let welcome_just_shown = if window.label() == "main" {
+        state.welcome_just_shown.swap(false, Ordering::SeqCst)
+    } else {
+        false
+    };
+
+    let shortcut_label = if state.hotkey_registered.load(Ordering::SeqCst) {
+        state.platform_info.hotkey_label.clone()
+    } else {
+        String::new()
+    };
 
     BootstrapPayload {
         settings,
         pets,
         capabilities,
-        shortcut_label: state.platform_info.hotkey_label.clone(),
+        shortcut_label,
         is_visible,
         bridge_port: state.bridge.bridge_port(),
         snapshot,
@@ -461,25 +655,43 @@ fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> BootstrapP
 }
 
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     mut settings: PetSettings,
+    persist: Option<bool>,
 ) -> Result<PetSettings, String> {
     settings.normalize();
-    settings.save()?;
+    let should_persist = persist.unwrap_or(true);
 
-    let (prev_visibility, rebuild_tray) = if let Ok(mut guard) = state.settings.lock() {
+    let (changed, prev_visibility, rebuild_tray) = if let Ok(mut guard) = state.settings.lock() {
+        let changed = *guard != settings;
         let prev_vis = guard.visibility_mode;
         let needs_rebuild = guard.selected_pet_id != settings.selected_pet_id
             || guard.pure_mini_mode != settings.pure_mini_mode
             || guard.stashed_edge != settings.stashed_edge
             || prev_vis != settings.visibility_mode;
         *guard = settings.clone();
-        (prev_vis, needs_rebuild)
+        (changed, prev_vis, needs_rebuild)
     } else {
-        (settings.visibility_mode, false)
+        (true, settings.visibility_mode, false)
     };
+
+    if changed {
+        state.settings_disk_dirty.store(true, Ordering::Release);
+    }
+
+    let was_dirty = state.settings_disk_dirty.load(Ordering::Acquire);
+    if should_persist && (changed || was_dirty) {
+        let settings_arc = Arc::clone(&state.settings);
+        let io_lock = Arc::clone(&state.settings_io_lock);
+        let disk_dirty = Arc::clone(&state.settings_disk_dirty);
+        tauri::async_runtime::spawn_blocking(move || {
+            persist_latest_settings_blocking(&settings_arc, &io_lock, &disk_dirty)
+        })
+        .await
+        .map_err(|e| format!("保存设置任务失败: {}", e))??;
+    }
 
     if settings.visibility_mode != prev_visibility {
         match settings.visibility_mode {
@@ -490,13 +702,21 @@ fn save_settings(
                 apply_overlay_visibility(&app, &state, true, false);
             }
             PetVisibilityMode::OnDemand => {
+                sync_bridge_power_for_visibility(
+                    &state,
+                    state.overlay_visible.load(Ordering::SeqCst),
+                    PetVisibilityMode::OnDemand,
+                );
                 rebuild_tray_menu(&app);
             }
         }
     } else if rebuild_tray {
         rebuild_tray_menu(&app);
     }
-    let _ = app.emit("whale://settings-updated", settings.clone());
+
+    if changed {
+        let _ = app.emit("whale://settings-updated", settings.clone());
+    }
     Ok(settings)
 }
 
@@ -538,51 +758,66 @@ async fn read_pet_sprite(
 #[tauri::command]
 async fn import_custom_pet_dialog(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     pick_directory: bool,
 ) -> Result<Option<PetDescriptor>, String> {
     let _guard = state.tracker.begin_dialog_guard();
-    let picker_app = app.clone();
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
 
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        if pick_directory {
-            picker_app
-                .dialog()
-                .file()
-                .set_title("选择自定义小鲸娘图集文件夹")
-                .blocking_pick_folder()
-        } else {
-            picker_app
-                .dialog()
-                .file()
-                .set_title("选择自定义小鲸娘精灵图 (PNG / WebP)")
-                .add_filter("Spritesheet", &["png", "webp"])
-                .blocking_pick_file()
-        }
-    })
-    .await
-    .map_err(|e| format!("文件选择对话框失败: {}", e))?;
+    if pick_directory {
+        app.dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("选择自定义小鲸娘图集文件夹")
+            .pick_folder(move |path| {
+                let _ = tx.try_send(path);
+            });
+    } else {
+        app.dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("选择自定义小鲸娘精灵图 (PNG / WebP)")
+            .add_filter("Spritesheet", &["png", "webp"])
+            .pick_file(move |path| {
+                let _ = tx.try_send(path);
+            });
+    }
 
-    let Some(file_path) = selected else {
+    let Some(file_path) = rx.recv().await.flatten() else {
         return Ok(None);
     };
     let path = file_path
         .into_path()
         .map_err(|_| "所选路径无效".to_string())?;
 
-    let (imported, all_pets) = tauri::async_runtime::spawn_blocking(move || {
+    let pets_io_lock = Arc::clone(&state.pets_io_lock);
+    let (canonical_imported, all_pets) = tauri::async_runtime::spawn_blocking(move || {
+        let _io = pets_io_lock
+            .lock()
+            .map_err(|_| "自定义皮肤操作锁异常".to_string())?;
         let imported = sprites::import_custom_pet(&path)?;
         let all_pets = sprites::load_all_pets();
-        Ok::<(PetDescriptor, Vec<PetDescriptor>), String>((imported, all_pets))
+        let canonical = all_pets
+            .iter()
+            .find(|p| {
+                !p.is_built_in
+                    && ((imported.folder_name.is_some() && p.folder_name == imported.folder_name)
+                        || p.spritesheet_file_path == imported.spritesheet_file_path)
+            })
+            .cloned()
+            .unwrap_or(imported);
+        Ok::<(PetDescriptor, Vec<PetDescriptor>), String>((canonical, all_pets))
     })
     .await
     .map_err(|e| format!("导入自定义皮肤任务失败: {}", e))??;
+
     if let Ok(mut g) = state.pets.lock() {
         *g = all_pets.clone();
     }
     let _ = app.emit("whale://pets-updated", all_pets);
     rebuild_tray_menu(&app);
-    Ok(Some(imported))
+    Ok(Some(canonical_imported))
 }
 
 #[tauri::command]
@@ -600,12 +835,17 @@ async fn delete_custom_pet(
         .cloned()
         .ok_or_else(|| "找不到指定的自定义皮肤".to_string())?;
 
+    let pets_io_lock = Arc::clone(&state.pets_io_lock);
     let all_pets = tauri::async_runtime::spawn_blocking(move || {
+        let _io = pets_io_lock
+            .lock()
+            .map_err(|_| "自定义皮肤操作锁异常".to_string())?;
         sprites::delete_custom_pet(&pet)?;
         Ok::<Vec<PetDescriptor>, String>(sprites::load_all_pets())
     })
     .await
     .map_err(|e| format!("删除自定义皮肤任务失败: {}", e))??;
+
     if let Ok(mut g) = state.pets.lock() {
         *g = all_pets.clone();
     }
@@ -619,7 +859,14 @@ async fn delete_custom_pet(
         }
     });
     if let Some(s) = fallback_settings {
-        let _ = s.save();
+        state.settings_disk_dirty.store(true, Ordering::Release);
+        let settings_arc = Arc::clone(&state.settings);
+        let io_lock = Arc::clone(&state.settings_io_lock);
+        let disk_dirty = Arc::clone(&state.settings_disk_dirty);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            persist_latest_settings_blocking(&settings_arc, &io_lock, &disk_dirty)
+        })
+        .await;
         let _ = app.emit("whale://settings-updated", s);
     }
 
@@ -629,14 +876,15 @@ async fn delete_custom_pet(
 }
 
 #[tauri::command]
-fn open_custom_pets_dir() -> Result<(), String> {
-    platform::open_folder(&PetSettings::custom_pets_dir())
+async fn open_custom_pets_dir() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| platform::open_folder(&PetSettings::custom_pets_dir()))
+        .await
+        .map_err(|e| format!("打开自定义皮肤目录任务失败: {}", e))?
 }
 
 #[tauri::command]
 fn refresh_bridge_state(state: State<'_, AppState>) -> Result<(), String> {
-    let bridge = Arc::clone(&state.bridge);
-    std::thread::spawn(move || bridge.refresh_state_from_plugin());
+    state.bridge.request_refresh();
     Ok(())
 }
 
@@ -660,7 +908,7 @@ fn resolve_approval(state: State<'_, AppState>, id: String, decision: String) ->
 
 #[tauri::command]
 fn open_dsh(state: State<'_, AppState>, conversation_id: Option<String>) -> Result<(), String> {
-    state.bridge.open_dsh(conversation_id);
+    state.bridge.open_dsh(conversation_id, Some(state.parent_pid));
     Ok(())
 }
 
@@ -671,17 +919,28 @@ fn toggle_mute_session(state: State<'_, AppState>, session_id: String) -> Result
 }
 
 #[tauri::command]
-fn dismiss_welcome_card(
+async fn dismiss_welcome_card(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.bridge.dismiss_welcome_card();
-    let updated = state.settings.lock().ok().map(|mut s| {
-        s.has_seen_welcome = true;
-        s.clone()
+    let updated = state.settings.lock().ok().and_then(|mut s| {
+        if !s.has_seen_welcome {
+            s.has_seen_welcome = true;
+            Some(s.clone())
+        } else {
+            None
+        }
     });
     if let Some(s) = updated {
-        let _ = s.save();
+        state.settings_disk_dirty.store(true, Ordering::Release);
+        let settings_arc = Arc::clone(&state.settings);
+        let io_lock = Arc::clone(&state.settings_io_lock);
+        let disk_dirty = Arc::clone(&state.settings_disk_dirty);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            persist_latest_settings_blocking(&settings_arc, &io_lock, &disk_dirty)
+        })
+        .await;
         let _ = app.emit("whale://settings-updated", s);
     }
     Ok(())
@@ -710,7 +969,8 @@ fn trigger_transient_animation(
     state: String,
     duration_ms: u64,
 ) -> Result<(), String> {
-    app.emit(
+    app.emit_to(
+        "main",
         "whale://transient-animation",
         TransientAnimationPayload {
             state,
@@ -723,21 +983,20 @@ fn trigger_transient_animation(
 #[tauri::command]
 async fn pick_attachment_files(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
     let _guard = state.tracker.begin_dialog_guard();
-    let picker_app = app.clone();
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("选择要附加的文件")
+        .pick_files(move |picked| {
+            let _ = tx.try_send(picked);
+        });
 
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        picker_app
-            .dialog()
-            .file()
-            .set_title("选择要附加的文件")
-            .blocking_pick_files()
-    })
-    .await
-    .map_err(|e| format!("打开文件选择器失败: {}", e))?;
-
+    let picked = rx.recv().await.flatten();
     let paths = picked
         .unwrap_or_default()
         .into_iter()
@@ -759,7 +1018,7 @@ async fn capture_appshot(state: State<'_, AppState>) -> Result<Option<String>, S
 #[allow(clippy::too_many_arguments)]
 fn update_interactive_rects(
     state: State<'_, AppState>,
-    rects: Vec<InteractiveRect>,
+    mut rects: Vec<InteractiveRect>,
     needs_outside_click: bool,
     is_stashed: bool,
     gaze_enabled: bool,
@@ -767,6 +1026,7 @@ fn update_interactive_rects(
     mascot_center_local: [f64; 2],
     mascot_width_px: f64,
 ) {
+    rects.truncate(64);
     state.tracker.update_interactive(
         rects,
         needs_outside_click,
@@ -802,22 +1062,35 @@ fn set_drag_active(
     state: State<'_, AppState>,
     active: bool,
 ) -> Result<DragStateSnapshot, String> {
-    state.tracker.set_drag_active_with_app(active, &app);
     let main_win = app
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不存在".to_string())?;
-    let cursor = app
-        .cursor_position()
-        .unwrap_or_else(|_| PhysicalPosition::new(0.0, 0.0));
+    let (cursor_x, cursor_y) = read_cursor_for_drag(&app).unwrap_or((0.0, 0.0));
     let win_pos = main_win
         .outer_position()
         .unwrap_or_else(|_| PhysicalPosition::new(0, 0));
     let scale = main_win.scale_factor().unwrap_or(1.0);
 
+    let grab_local = if active && scale.is_finite() && scale > 0.0 {
+        Some((
+            (cursor_x - win_pos.x as f64) / scale,
+            (cursor_y - win_pos.y as f64) / scale,
+        ))
+    } else {
+        None
+    };
+
+    state
+        .tracker
+        .update_window_geometry(win_pos.x, win_pos.y, scale);
+    state
+        .tracker
+        .set_drag_active_with_app(active, &app, grab_local);
+
     Ok(DragStateSnapshot {
         active,
-        cursor_x: cursor.x,
-        cursor_y: cursor.y,
+        cursor_x,
+        cursor_y,
         win_x: win_pos.x,
         win_y: win_pos.y,
         scale_factor: scale,
@@ -827,6 +1100,7 @@ fn set_drag_active(
 #[tauri::command]
 fn step_drag_from_cursor(
     app: AppHandle,
+    state: State<'_, AppState>,
     start_cursor_x: f64,
     start_cursor_y: f64,
     start_win_x: f64,
@@ -836,19 +1110,40 @@ fn step_drag_from_cursor(
         || !start_cursor_y.is_finite()
         || !start_win_x.is_finite()
         || !start_win_y.is_finite()
+        || start_cursor_x.abs() > MAX_WINDOW_COORD
+        || start_cursor_y.abs() > MAX_WINDOW_COORD
+        || start_win_x.abs() > MAX_WINDOW_COORD
+        || start_win_y.abs() > MAX_WINDOW_COORD
     {
         return Err("拖拽坐标参数非法".to_string());
     }
     let main_win = app
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不存在".to_string())?;
-    let cursor = app
-        .cursor_position()
-        .map_err(|e| format!("无法获取鼠标位置: {}", e))?;
-    let dx = cursor.x - start_cursor_x;
-    let dy = cursor.y - start_cursor_y;
-    let target_x = (start_win_x + dx).round() as i32;
-    let target_y = (start_win_y + dy).round() as i32;
+    let (cursor_x, cursor_y) =
+        read_cursor_for_drag(&app).ok_or_else(|| "无法获取鼠标位置".to_string())?;
+    let dx = cursor_x - start_cursor_x;
+    let dy = cursor_y - start_cursor_y;
+
+    let scale = main_win.scale_factor().unwrap_or(1.0);
+    // Preserve logical grab point across mixed-DPI monitor transitions.
+    let (raw_target_x, raw_target_y) =
+        if let Some((grab_lx, grab_ly)) = state.tracker.drag_grab_local() {
+            if scale.is_finite() && scale > 0.0 {
+                (cursor_x - grab_lx * scale, cursor_y - grab_ly * scale)
+            } else {
+                (start_win_x + dx, start_win_y + dy)
+            }
+        } else {
+            (start_win_x + dx, start_win_y + dy)
+        };
+
+    let target_x = raw_target_x
+        .clamp(-MAX_WINDOW_COORD, MAX_WINDOW_COORD)
+        .round() as i32;
+    let target_y = raw_target_y
+        .clamp(-MAX_WINDOW_COORD, MAX_WINDOW_COORD)
+        .round() as i32;
 
     let current = main_win
         .outer_position()
@@ -858,31 +1153,47 @@ fn step_drag_from_cursor(
         let _ = main_win.set_position(PhysicalPosition::new(target_x, target_y));
     }
 
-    let scale = main_win.scale_factor().unwrap_or(1.0);
+    let post_scale = main_win.scale_factor().unwrap_or(scale);
+    state
+        .tracker
+        .update_window_geometry(target_x, target_y, post_scale);
 
     Ok(DragStepResult {
         moved,
-        cursor_x: cursor.x,
-        cursor_y: cursor.y,
+        cursor_x,
+        cursor_y,
         win_x: target_x,
         win_y: target_y,
         dx,
         dy,
-        scale_factor: scale,
+        scale_factor: post_scale,
     })
 }
 
 #[tauri::command]
-fn set_window_position(app: AppHandle, x: f64, y: f64) -> Result<(), String> {
-    if !x.is_finite() || !y.is_finite() {
+fn set_window_position(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || x.abs() > MAX_WINDOW_COORD
+        || y.abs() > MAX_WINDOW_COORD
+    {
         return Err("窗口坐标非法".to_string());
     }
     let main_win = app
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不存在".to_string())?;
+    let ix = x.round() as i32;
+    let iy = y.round() as i32;
     main_win
-        .set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))
-        .map_err(|e| format!("移动窗口失败: {}", e))
+        .set_position(PhysicalPosition::new(ix, iy))
+        .map_err(|e| format!("移动窗口失败: {}", e))?;
+    state.tracker.update_window_position(ix, iy);
+    Ok(())
 }
 
 #[tauri::command]
@@ -894,12 +1205,45 @@ fn get_monitors_info(app: AppHandle, state: State<'_, AppState>) -> Result<Monit
 }
 
 #[tauri::command]
-fn focus_main_window(app: AppHandle, focus: bool) -> Result<(), String> {
+fn focus_main_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    focus: bool,
+) -> Result<(), String> {
+    let main_win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不存在".to_string())?;
     if focus {
-        let main_win = app
-            .get_webview_window("main")
-            .ok_or_else(|| "主窗口不存在".to_string())?;
+        let fg = platform::get_foreground_window();
+        #[cfg(windows)]
+        {
+            if let Ok(hwnd) = main_win.hwnd() {
+                let main_raw = hwnd.0 as isize;
+                if fg != 0 && fg != main_raw {
+                    state.prev_foreground_hwnd.store(fg, Ordering::SeqCst);
+                }
+                platform::configure_overlay_window_styles(
+                    hwnd.0 as *mut core::ffi::c_void,
+                    false,
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if fg != 0 {
+                state.prev_foreground_hwnd.store(fg, Ordering::SeqCst);
+            }
+        }
         let _ = main_win.set_focus();
+    } else {
+        #[cfg(windows)]
+        if let Ok(hwnd) = main_win.hwnd() {
+            platform::configure_overlay_window_styles(hwnd.0 as *mut core::ffi::c_void, true);
+        }
+        let prev = state.prev_foreground_hwnd.swap(0, Ordering::SeqCst);
+        if prev != 0 {
+            platform::restore_foreground_window(prev);
+        }
     }
     Ok(())
 }
@@ -944,19 +1288,28 @@ pub fn run(config: RuntimeConfig) {
         welcome_just_shown = true;
     }
 
+    let initial_persisted = settings.clone();
+    let parent_pid = config.parent_pid;
+
     let app_state = AppState {
         settings: Arc::new(Mutex::new(settings)),
+        settings_io_lock: Arc::new(Mutex::new(Some(initial_persisted))),
+        settings_disk_dirty: Arc::new(AtomicBool::new(false)),
         pets: Arc::new(Mutex::new(pets)),
+        pets_io_lock: Arc::new(Mutex::new(())),
+        settings_window_lock: Arc::new(Mutex::new(())),
+        tray_rebuild_pending: Arc::new(AtomicBool::new(false)),
+        hotkey_registered: Arc::new(AtomicBool::new(false)),
+        prev_foreground_hwnd: Arc::new(AtomicIsize::new(0)),
+        parent_pid,
         bridge: Arc::clone(&bridge),
         tracker: Arc::clone(&tracker),
         overlay_visible: Arc::new(AtomicBool::new(initial_visible)),
         welcome_just_shown: AtomicBool::new(welcome_just_shown),
         shutdown_done: Arc::new(AtomicBool::new(false)),
         platform_info: platform_info.clone(),
-        instance_lock: Mutex::new(Some(lock)),
+        instance_lock: lock,
     };
-
-    let parent_pid = config.parent_pid;
 
     let builder = tauri::Builder::default()
         .manage(app_state)
@@ -968,15 +1321,17 @@ pub fn run(config: RuntimeConfig) {
                         && triggered.matches(Modifiers::ALT | Modifiers::SHIFT, Code::Space)
                     {
                         let state = app.state::<AppState>();
-                        apply_overlay_visibility(app, &state, true, false);
-                        if let Some(main_win) = app.get_webview_window("main") {
-                            let _ = main_win.set_focus();
+                        if !state.overlay_visible.load(Ordering::SeqCst) {
+                            apply_overlay_visibility(app, &state, true, false);
                         }
-                        let _ = app.emit(
+                        // Do not unconditionally call set_focus(); frontend openQuickChat()
+                        // requests focus when opening and restores previous foreground when closing.
+                        let _ = app.emit_to(
+                            "main",
                             "whale://hotkey",
                             HotkeyPayload {
                                 action: "quick-chat".to_string(),
-                                shortcut: "Alt+Shift+Space".to_string(),
+                                shortcut: state.platform_info.hotkey_label.clone(),
                             },
                         );
                     }
@@ -1015,16 +1370,19 @@ pub fn run(config: RuntimeConfig) {
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
-            // Wire bridge emitters to Tauri events.
+            // Wire bridge emitters & power-state transitions to Tauri events.
             let bridge_emit_app = app_handle.clone();
             let wave_emit_app = app_handle.clone();
+            let power_emit_app = app_handle.clone();
+            let power_tracker = Arc::clone(&app.state::<AppState>().tracker);
             let bridge_ref = Arc::clone(&app.state::<AppState>().bridge);
             bridge_ref.set_callbacks(
                 Arc::new(move |payload| {
                     let _ = bridge_emit_app.emit("whale://bridge-state", payload);
                 }),
                 Arc::new(move |anim_state, duration_ms| {
-                    let _ = wave_emit_app.emit(
+                    let _ = wave_emit_app.emit_to(
+                        "main",
                         "whale://transient-animation",
                         TransientAnimationPayload {
                             state: anim_state,
@@ -1033,23 +1391,128 @@ pub fn run(config: RuntimeConfig) {
                     );
                 }),
             );
+            bridge_ref.set_on_power_state_changed(Arc::new(move |paused, low_power_mode| {
+                power_tracker.set_power_paused(paused);
+                let _ = power_emit_app.emit_to(
+                    "main",
+                    "whale://power-state",
+                    PowerStatePayload {
+                        paused,
+                        low_power_mode,
+                    },
+                );
+            }));
             let shutdown_app = app_handle.clone();
             bridge_ref.set_shutdown_callback(Arc::new(move || {
                 perform_shutdown(&shutdown_app);
                 shutdown_app.exit(0);
             }));
+            let initial_mode = app
+                .state::<AppState>()
+                .settings
+                .lock()
+                .map(|s| s.visibility_mode)
+                .unwrap_or(PetVisibilityMode::Always);
+            sync_bridge_power_for_visibility(
+                &app.state::<AppState>(),
+                initial_visible,
+                initial_mode,
+            );
             bridge_ref.start();
 
-            // Configure main overlay window events and initial visibility.
+            // Configure main overlay window styles, click-through, and event listeners.
+            // Keep "main" hidden until frontend completes restoreInitialPlacement() and
+            // calls set_overlay_visible(true, false) (prevents startup flash/focus steal).
             if let Some(main_win) = app.get_webview_window("main") {
-                if !initial_visible {
-                    let _ = main_win.hide();
+                #[cfg(windows)]
+                if let Ok(hwnd) = main_win.hwnd() {
+                    platform::configure_overlay_window_styles(
+                        hwnd.0 as *mut core::ffi::c_void,
+                        true,
+                    );
                 }
+                let _ = main_win.set_ignore_cursor_events(true);
+
+                let init_pos = main_win
+                    .outer_position()
+                    .unwrap_or_else(|_| PhysicalPosition::new(0, 0));
+                let init_scale = main_win.scale_factor().unwrap_or(1.0);
+                app.state::<AppState>()
+                    .tracker
+                    .update_window_geometry(init_pos.x, init_pos.y, init_scale);
+
                 let win_app = app_handle.clone();
+                let monitor_emit_state = Arc::new(Mutex::new((
+                    None::<Instant>,
+                    None::<String>,
+                )));
                 main_win.on_window_event(move |event| match event {
+                    WindowEvent::Moved(pos) => {
+                        let st = win_app.state::<AppState>();
+                        st.tracker.update_window_position(pos.x, pos.y);
+                        if !st.tracker.is_drag_active() {
+                            let should_check = monitor_emit_state
+                                .lock()
+                                .ok()
+                                .map(|(last, _)| {
+                                    last.map(|t| t.elapsed() >= Duration::from_millis(250))
+                                        .unwrap_or(true)
+                                })
+                                .unwrap_or(false);
+                            if should_check {
+                                let payload = collect_monitors_payload(
+                                    &win_app,
+                                    st.platform_info.is_pure_wayland,
+                                );
+                                let sig = monitors_topology_signature(&payload);
+                                let changed = monitor_emit_state
+                                    .lock()
+                                    .ok()
+                                    .map(|mut guard| {
+                                        guard.0 = Some(Instant::now());
+                                        let diff = guard.1.as_deref() != Some(sig.as_str());
+                                        if diff {
+                                            guard.1 = Some(sig);
+                                        }
+                                        diff
+                                    })
+                                    .unwrap_or(false);
+                                if changed {
+                                    let _ = win_app.emit_to(
+                                        "main",
+                                        "whale://monitors-changed",
+                                        payload,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        let st = win_app.state::<AppState>();
+                        if let Some(mw) = win_app.get_webview_window("main") {
+                            if let Ok(pos) = mw.outer_position() {
+                                st.tracker.update_window_geometry(pos.x, pos.y, *scale_factor);
+                            } else {
+                                st.tracker.update_window_scale(*scale_factor);
+                            }
+                        } else {
+                            st.tracker.update_window_scale(*scale_factor);
+                        }
+                        let payload = collect_monitors_payload(
+                            &win_app,
+                            st.platform_info.is_pure_wayland,
+                        );
+                        let sig = monitors_topology_signature(&payload);
+                        if let Ok(mut guard) = monitor_emit_state.lock() {
+                            guard.0 = Some(Instant::now());
+                            guard.1 = Some(sig);
+                        }
+                        let _ = win_app.emit_to("main", "whale://monitors-changed", payload);
+                    }
                     WindowEvent::DragDrop(drag_event) => match drag_event {
                         DragDropEvent::Enter { paths, position } => {
-                            let _ = win_app.emit(
+                            let _ = win_app.emit_to(
+                                "main",
                                 "whale://file-drop",
                                 FileDropPayload {
                                     phase: "enter".to_string(),
@@ -1063,7 +1526,8 @@ pub fn run(config: RuntimeConfig) {
                             );
                         }
                         DragDropEvent::Over { position } => {
-                            let _ = win_app.emit(
+                            let _ = win_app.emit_to(
+                                "main",
                                 "whale://file-drop",
                                 FileDropPayload {
                                     phase: "over".to_string(),
@@ -1074,7 +1538,8 @@ pub fn run(config: RuntimeConfig) {
                             );
                         }
                         DragDropEvent::Drop { paths, position } => {
-                            let _ = win_app.emit(
+                            let _ = win_app.emit_to(
+                                "main",
                                 "whale://file-drop",
                                 FileDropPayload {
                                     phase: "drop".to_string(),
@@ -1088,7 +1553,8 @@ pub fn run(config: RuntimeConfig) {
                             );
                         }
                         DragDropEvent::Leave => {
-                            let _ = win_app.emit(
+                            let _ = win_app.emit_to(
+                                "main",
                                 "whale://file-drop",
                                 FileDropPayload {
                                     phase: "leave".to_string(),
@@ -1104,9 +1570,14 @@ pub fn run(config: RuntimeConfig) {
                         let st = win_app.state::<AppState>();
                         if st.tracker.needs_outside_click()
                             && !st.tracker.is_dialog_open()
+                            && !st.tracker.is_in_dialog_grace()
                             && !st.tracker.is_drag_active()
                         {
-                            let _ = win_app.emit("whale://outside-click", serde_json::json!({}));
+                            let _ = win_app.emit_to(
+                                "main",
+                                "whale://outside-click",
+                                serde_json::json!({}),
+                            );
                         }
                     }
                     WindowEvent::CloseRequested { api, .. } => {
@@ -1116,6 +1587,27 @@ pub fn run(config: RuntimeConfig) {
                     }
                     _ => {}
                 });
+            }
+
+            // Register global shortcut BEFORE building the tray menu so shortcut label reflects actual status.
+            if platform_info.supports_global_shortcut {
+                let reg_shortcut =
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
+                match app.global_shortcut().register(reg_shortcut) {
+                    Ok(()) => {
+                        app.state::<AppState>()
+                            .hotkey_registered
+                            .store(true, Ordering::SeqCst);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[WhalePet] Global shortcut Alt+Shift+Space registration failed: {}",
+                            err
+                        );
+                    }
+                }
+            } else {
+                eprintln!("[WhalePet] Pure Wayland session detected; global shortcut disabled.");
             }
 
             // Build system tray icon + dynamic menu.
@@ -1131,20 +1623,6 @@ pub fn run(config: RuntimeConfig) {
                     handle_tray_menu_event(app, event.id().as_ref());
                 })
                 .build(app)?;
-
-            // Register global shortcut gracefully (Wayland / conflict must never panic).
-            if platform_info.supports_global_shortcut {
-                let reg_shortcut =
-                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
-                if let Err(err) = app.global_shortcut().register(reg_shortcut) {
-                    eprintln!(
-                        "[WhalePet] Global shortcut Alt+Shift+Space registration failed: {}",
-                        err
-                    );
-                }
-            } else {
-                eprintln!("[WhalePet] Pure Wayland session detected; global shortcut disabled.");
-            }
 
             // Start adaptive physical-pixel cursor tracker & click-through thread.
             let tracker_ref = Arc::clone(&app.state::<AppState>().tracker);

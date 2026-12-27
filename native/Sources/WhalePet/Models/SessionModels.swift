@@ -54,8 +54,59 @@ struct SessionActivity: Identifiable, Codable, Equatable {
     var isWaitingApproval: Bool = false
     var hasCanonicalTitle: Bool = false
 
+    init(
+        id: String,
+        title: String,
+        subtitle: String,
+        status: SessionStatus,
+        updatedAt: Date,
+        workspaceName: String?,
+        toolName: String?,
+        errorMessage: String?,
+        isUnread: Bool,
+        isMuted: Bool,
+        isWelcomeCard: Bool = false,
+        isWaitingApproval: Bool = false,
+        hasCanonicalTitle: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.status = status
+        self.updatedAt = updatedAt.timeIntervalSince1970.isFinite ? updatedAt : .distantPast
+        self.workspaceName = workspaceName
+        self.toolName = toolName
+        self.errorMessage = errorMessage
+        self.isUnread = isUnread
+        self.isMuted = isMuted
+        self.isWelcomeCard = isWelcomeCard
+        self.isWaitingApproval = isWaitingApproval
+        self.hasCanonicalTitle = hasCanonicalTitle
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "DeepSeek 会话"
+        subtitle = (try? c.decodeIfPresent(String.self, forKey: .subtitle)) ?? "点击在 DeepSeek Harness 打开"
+        status = (try? c.decodeIfPresent(SessionStatus.self, forKey: .status)) ?? .idle
+        let decodedDate = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? .distantPast
+        updatedAt = decodedDate.timeIntervalSince1970.isFinite ? decodedDate : .distantPast
+        workspaceName = try? c.decodeIfPresent(String.self, forKey: .workspaceName)
+        toolName = try? c.decodeIfPresent(String.self, forKey: .toolName)
+        errorMessage = try? c.decodeIfPresent(String.self, forKey: .errorMessage)
+        isUnread = (try? c.decodeIfPresent(Bool.self, forKey: .isUnread)) ?? false
+        isMuted = (try? c.decodeIfPresent(Bool.self, forKey: .isMuted)) ?? false
+        isWelcomeCard = (try? c.decodeIfPresent(Bool.self, forKey: .isWelcomeCard)) ?? false
+        isWaitingApproval = (try? c.decodeIfPresent(Bool.self, forKey: .isWaitingApproval)) ?? false
+        hasCanonicalTitle = (try? c.decodeIfPresent(Bool.self, forKey: .hasCanonicalTitle)) ?? false
+    }
+
     var relativeTimeText: String {
-        let delta = max(0, Int(Date().timeIntervalSince(updatedAt)))
+        let raw = Date().timeIntervalSince(updatedAt)
+        guard raw.isFinite else { return "刚刚" }
+        let clamped = min(max(0.0, raw), Double(Int.max / 2))
+        let delta = Int(clamped)
         if delta < 10 { return "刚刚" }
         if delta < 60 { return "\(delta)秒前" }
         if delta < 3600 { return "\(delta / 60)分钟前" }

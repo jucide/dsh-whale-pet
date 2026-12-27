@@ -20,7 +20,10 @@ const MAX_PUSH_CONNECTIONS: usize = 16;
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const CACHE_DEBOUNCE: Duration = Duration::from_millis(500);
+const POLL_HTTP_TIMEOUT: Duration = Duration::from_millis(4500);
+const APPROVAL_TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 const MAX_SESSIONS: usize = 14;
+const MAX_PENDING_APPROVALS: usize = 32;
 
 struct PushConnGuard {
     active: Arc<AtomicUsize>,
@@ -29,6 +32,14 @@ struct PushConnGuard {
 impl Drop for PushConnGuard {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -347,7 +358,7 @@ fn remaining_read_timeout(deadline: Instant) -> Option<Duration> {
     if now >= deadline {
         None
     } else {
-        Some((deadline - now).max(Duration::from_millis(1)))
+        Some(deadline.saturating_duration_since(now).max(Duration::from_millis(1)))
     }
 }
 
@@ -542,6 +553,16 @@ fn sort_and_cap_sessions(sessions: &mut Vec<SessionActivity>) {
     }
 }
 
+/// Returns the 30-second backward-rejection window in the same unit as `ts`
+/// (plugin emits epoch seconds `~1.7e9`; millisecond timestamps `>= 1e11` also supported).
+fn stale_backward_window(ts: f64) -> f64 {
+    if ts >= 1e11 {
+        30_000.0
+    } else {
+        30.0
+    }
+}
+
 struct BridgeInner {
     sessions: Vec<SessionActivity>,
     pending_approvals: Vec<PendingApprovalRequest>,
@@ -552,6 +573,17 @@ struct BridgeInner {
     disconnected_streak: u32,
     last_saved_sessions_json: Option<Vec<u8>>,
     cache_dirty_at: Option<Instant>,
+    cache_dirty_gen: u64,
+    cache_retry_streak: u32,
+    cache_retry_after: Option<Instant>,
+    last_applied_snapshot_ts: Option<f64>,
+    recently_resolved_approvals: HashMap<String, Instant>,
+    last_contact_at: Option<Instant>,
+    last_push_at: Option<Instant>,
+    paused: bool,
+    requested_low_power: bool,
+    battery_saver: bool,
+    last_emitted_power_state: Option<(bool, bool)>,
 }
 
 impl BridgeInner {
@@ -566,12 +598,20 @@ impl BridgeInner {
         }
     }
 
-    fn mark_cache_dirty(&mut self) {
-        self.cache_dirty_at = Some(Instant::now());
+    fn effective_low_power(&self) -> bool {
+        self.requested_low_power || self.battery_saver
     }
 
-    fn prepare_cache_write_candidate(&mut self) -> Option<(Vec<u8>, Instant)> {
-        let dirty_at = self.cache_dirty_at?;
+    fn mark_cache_dirty(&mut self) {
+        self.cache_dirty_gen = self.cache_dirty_gen.wrapping_add(1);
+        if self.cache_dirty_at.is_none() {
+            self.cache_dirty_at = Some(Instant::now());
+        }
+        self.cache_retry_after = None;
+    }
+
+    fn prepare_cache_write_candidate(&mut self) -> Option<(Vec<u8>, u64)> {
+        self.cache_dirty_at?;
         let to_save: Vec<&SessionActivity> = self
             .sessions
             .iter()
@@ -580,28 +620,47 @@ impl BridgeInner {
         let data = serde_json::to_vec(&to_save).ok()?;
         if self.last_saved_sessions_json.as_deref() == Some(data.as_slice()) {
             self.cache_dirty_at = None;
+            self.cache_retry_streak = 0;
+            self.cache_retry_after = None;
             return None;
         }
-        Some((data, dirty_at))
+        Some((data, self.cache_dirty_gen))
+    }
+
+    fn prune_expired_tombstones(&mut self, now: Instant) {
+        self.recently_resolved_approvals
+            .retain(|_, ts| now.saturating_duration_since(*ts) < APPROVAL_TOMBSTONE_TTL);
+    }
+
+    fn prune_plugin_approvals(&mut self) -> bool {
+        let before = self.pending_approvals.len();
+        self.pending_approvals
+            .retain(|a| a.source != ApprovalSource::DshPlugin);
+        self.pending_approvals.len() != before
     }
 }
 
 type StateCallback = Arc<dyn Fn(BridgeStatePayload) + Send + Sync>;
 type WaveCallback = Arc<dyn Fn(String, u64) + Send + Sync>;
 type ShutdownCallback = Arc<dyn Fn() + Send + Sync>;
+type PowerStateCallback = Arc<dyn Fn(bool, bool) + Send + Sync>;
 
 pub struct BridgeService {
     bridge_port: u16,
     push_port: u16,
+    parent_pid: u32,
     bridge_token: String,
     cache_io_lock: Mutex<()>,
     inner: Mutex<BridgeInner>,
     shutdown: AtomicBool,
+    force_poll: AtomicBool,
+    refresh_in_flight: AtomicBool,
     poll_signal: (Mutex<u64>, Condvar),
     cache_signal: (Mutex<u64>, Condvar),
     on_state_changed: Mutex<Option<StateCallback>>,
     on_wave: Mutex<Option<WaveCallback>>,
     on_shutdown: Mutex<Option<ShutdownCallback>>,
+    on_power_state_changed: Mutex<Option<PowerStateCallback>>,
 }
 
 impl BridgeService {
@@ -617,6 +676,7 @@ impl BridgeService {
         Arc::new(Self {
             bridge_port: config.bridge_port,
             push_port: config.push_port,
+            parent_pid: config.parent_pid,
             bridge_token: sanitize_bridge_token(&config.bridge_token),
             cache_io_lock: Mutex::new(()),
             inner: Mutex::new(BridgeInner {
@@ -629,13 +689,27 @@ impl BridgeService {
                 disconnected_streak: 0,
                 last_saved_sessions_json: initial_bytes,
                 cache_dirty_at: None,
+                cache_dirty_gen: 0,
+                cache_retry_streak: 0,
+                cache_retry_after: None,
+                last_applied_snapshot_ts: None,
+                recently_resolved_approvals: HashMap::new(),
+                last_contact_at: None,
+                last_push_at: None,
+                paused: false,
+                requested_low_power: false,
+                battery_saver: false,
+                last_emitted_power_state: None,
             }),
             shutdown: AtomicBool::new(false),
+            force_poll: AtomicBool::new(false),
+            refresh_in_flight: AtomicBool::new(false),
             poll_signal: (Mutex::new(0), Condvar::new()),
             cache_signal: (Mutex::new(0), Condvar::new()),
             on_state_changed: Mutex::new(None),
             on_wave: Mutex::new(None),
             on_shutdown: Mutex::new(None),
+            on_power_state_changed: Mutex::new(None),
         })
     }
 
@@ -654,6 +728,74 @@ impl BridgeService {
         }
     }
 
+    pub fn set_on_power_state_changed(&self, on_power_state_changed: PowerStateCallback) {
+        if let Ok(mut cb) = self.on_power_state_changed.lock() {
+            *cb = Some(on_power_state_changed);
+        }
+    }
+
+    fn emit_power_state(&self, paused: bool, low_power_mode: bool) {
+        let cb = self
+            .on_power_state_changed
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f(paused, low_power_mode);
+        }
+    }
+
+    fn sync_battery_saver(&self) {
+        let saver = platform::is_battery_saver_active();
+        let emit = self.inner.lock().ok().and_then(|mut g| {
+            g.battery_saver = saver;
+            let next = (g.paused, g.effective_low_power());
+            if g.last_emitted_power_state != Some(next) {
+                g.last_emitted_power_state = Some(next);
+                Some(next)
+            } else {
+                None
+            }
+        });
+        if let Some((paused, low_power)) = emit {
+            self.emit_power_state(paused, low_power);
+        }
+    }
+
+    pub fn set_power_state(&self, paused: bool, low_power_mode: bool) {
+        let (emit, waking) = self
+            .inner
+            .lock()
+            .map(|mut g| {
+                let prev_paused = g.paused;
+                g.paused = paused;
+                g.requested_low_power = low_power_mode;
+                let next = (g.paused, g.effective_low_power());
+                let emit = if g.last_emitted_power_state != Some(next) {
+                    g.last_emitted_power_state = Some(next);
+                    Some(next)
+                } else {
+                    None
+                };
+                (emit, prev_paused && !paused)
+            })
+            .unwrap_or((None, false));
+
+        if waking {
+            self.force_poll.store(true, Ordering::Release);
+        }
+        self.notify_poll();
+
+        if let Some((p, low)) = emit {
+            self.emit_power_state(p, low);
+        }
+    }
+
+    pub fn request_refresh(&self) {
+        self.force_poll.store(true, Ordering::Release);
+        self.notify_poll();
+    }
+
     fn load_cached_sessions(path: &Path) -> (Vec<SessionActivity>, Option<Vec<u8>>) {
         let Ok(bytes) = fs::read(path) else {
             return (Vec::new(), None);
@@ -661,10 +803,11 @@ impl BridgeService {
         let Ok(parsed) = serde_json::from_slice::<Vec<SessionActivity>>(&bytes) else {
             return (Vec::new(), None);
         };
-        let filtered: Vec<SessionActivity> = parsed
+        let mut filtered: Vec<SessionActivity> = parsed
             .into_iter()
             .filter(|s| !s.is_welcome_card && !s.id.starts_with("demo-"))
             .collect();
+        sort_and_cap_sessions(&mut filtered);
         (filtered, Some(bytes))
     }
 
@@ -682,7 +825,7 @@ impl BridgeService {
         }
     }
 
-    fn notify_poll(&self) {
+    pub fn notify_poll(&self) {
         let (lock, cvar) = &self.poll_signal;
         if let Ok(mut g) = lock.lock() {
             *g = g.wrapping_add(1);
@@ -741,14 +884,26 @@ impl BridgeService {
             .lock()
             .ok()
             .and_then(|mut g| g.prepare_cache_write_candidate());
-        let Some((bytes, dirty_at)) = candidate else {
+        let Some((bytes, dirty_gen)) = candidate else {
             return;
         };
-        if atomic_write_private_file(&PetSettings::sessions_cache_path(), &bytes).is_ok() {
-            if let Ok(mut g) = self.inner.lock() {
-                g.last_saved_sessions_json = Some(bytes);
-                if g.cache_dirty_at == Some(dirty_at) {
-                    g.cache_dirty_at = None;
+        match atomic_write_private_file(&PetSettings::sessions_cache_path(), &bytes) {
+            Ok(()) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.last_saved_sessions_json = Some(bytes);
+                    g.cache_retry_streak = 0;
+                    g.cache_retry_after = None;
+                    if g.cache_dirty_gen == dirty_gen {
+                        g.cache_dirty_at = None;
+                    }
+                }
+            }
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.cache_retry_streak = g.cache_retry_streak.saturating_add(1).min(8);
+                    let shift = (g.cache_retry_streak - 1).min(6);
+                    let backoff_secs = (2u64 << shift).min(120);
+                    g.cache_retry_after = Some(Instant::now() + Duration::from_secs(backoff_secs));
                 }
             }
         }
@@ -763,24 +918,54 @@ impl BridgeService {
                 if svc.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let wait_dur = {
-                    let dirty_at = svc.inner.lock().ok().and_then(|g| g.cache_dirty_at);
-                    match dirty_at {
-                        None => Duration::from_secs(3600),
-                        Some(t) => {
-                            let elapsed = t.elapsed();
-                            if elapsed >= CACHE_DEBOUNCE {
-                                svc.flush_cache_now();
-                                continue;
+
+                let next_wake: Option<Instant> = {
+                    let Ok(g) = svc.inner.lock() else {
+                        break;
+                    };
+                    g.cache_dirty_at.map(|dirty_at| {
+                        let debounce_target = dirty_at + CACHE_DEBOUNCE;
+                        match g.cache_retry_after {
+                            Some(retry_at) if retry_at > debounce_target => retry_at,
+                            _ => debounce_target,
+                        }
+                    })
+                };
+
+                match next_wake {
+                    None => {
+                        // Clean: park indefinitely via Condvar::wait (0 idle wakeups).
+                        let (lock, cvar) = &svc.cache_signal;
+                        if let Ok(mut guard) = lock.lock() {
+                            while *guard == seen_gen && !svc.shutdown.load(Ordering::SeqCst) {
+                                let still_clean = svc
+                                    .inner
+                                    .lock()
+                                    .map(|g| g.cache_dirty_at.is_none())
+                                    .unwrap_or(true);
+                                if !still_clean {
+                                    break;
+                                }
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(e) => e.into_inner(),
+                                };
                             }
-                            CACHE_DEBOUNCE - elapsed
                         }
                     }
-                };
-                let (lock, cvar) = &svc.cache_signal;
-                if let Ok(guard) = lock.lock() {
-                    if *guard == seen_gen {
-                        let _ = cvar.wait_timeout(guard, wait_dur);
+                    Some(target) => {
+                        let now = Instant::now();
+                        if now >= target {
+                            svc.flush_cache_now();
+                            continue;
+                        }
+                        let wait_dur = target.saturating_duration_since(now);
+                        let (lock, cvar) = &svc.cache_signal;
+                        if let Ok(guard) = lock.lock() {
+                            if *guard == seen_gen && !svc.shutdown.load(Ordering::SeqCst) {
+                                let _ = cvar.wait_timeout(guard, wait_dur);
+                            }
+                        }
                     }
                 }
             })
@@ -797,7 +982,10 @@ impl BridgeService {
                 let listener = match TcpListener::bind(addr) {
                     Ok(l) => l,
                     Err(e) => {
-                        eprintln!("[DshBridge] Push receiver bind 127.0.0.1:{} failed: {}", port, e);
+                        eprintln!(
+                            "[DshBridge] Push receiver bind 127.0.0.1:{} failed: {}",
+                            port, e
+                        );
                         return;
                     }
                 };
@@ -943,14 +1131,15 @@ impl BridgeService {
             }
         }
 
-        send_http_json(&mut stream, 200, "OK", r#"{"ok":true}"#);
-
         if parsed.target == "/shutdown" {
+            send_http_json(&mut stream, 200, "OK", r#"{"ok":true}"#);
             drop(stream);
             if !self.shutdown.swap(true, Ordering::SeqCst) {
                 self.notify_poll();
                 self.notify_cache();
                 self.flush_cache_now();
+                let addr = SocketAddr::from(([127, 0, 0, 1], self.push_port));
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(80));
                 let cb = self.on_shutdown.lock().ok().and_then(|g| g.clone());
                 if let Some(f) = cb {
                     std::thread::Builder::new()
@@ -964,11 +1153,26 @@ impl BridgeService {
             return;
         }
 
-        if expected_len > 0 {
+        let decoded_snap = if expected_len > 0 {
             let body_slice = &buf[body_start..body_start + expected_len];
-            if let Ok(snap) = serde_json::from_slice::<DshBridgeSnapshot>(body_slice) {
-                self.apply_plugin_snapshot(snap);
+            match serde_json::from_slice::<DshBridgeSnapshot>(body_slice) {
+                Ok(snap) => Some(snap),
+                Err(_) => {
+                    reject_http(
+                        &mut stream,
+                        HttpReject::new(400, "Bad Request", "invalid json payload"),
+                    );
+                    return;
+                }
             }
+        } else {
+            None
+        };
+
+        send_http_json(&mut stream, 200, "OK", r#"{"ok":true}"#);
+
+        if let Some(snap) = decoded_snap {
+            self.apply_plugin_snapshot_internal(snap, true);
         }
     }
 
@@ -977,48 +1181,157 @@ impl BridgeService {
         std::thread::Builder::new()
             .name("whale-bridge-poll".to_string())
             .spawn(move || {
-                // Immediate initial refresh on startup.
+                svc.sync_battery_saver();
+                // Immediate initial refresh on startup so bootstrap knows connection state.
                 svc.refresh_state_from_plugin();
 
                 loop {
-                    let seen_gen = svc.poll_signal.0.lock().map(|g| *g).unwrap_or(0);
                     if svc.shutdown.load(Ordering::SeqCst) {
                         break;
                     }
-                    let wait_dur = {
+                    svc.sync_battery_saver();
+
+                    let (is_paused, wait_dur) = {
                         let Ok(g) = svc.inner.lock() else {
                             break;
                         };
-                        if g.is_connected_to_plugin {
-                            Duration::from_secs(60)
+                        if g.paused {
+                            (true, Duration::ZERO)
+                        } else if g.is_connected_to_plugin {
+                            let interval = if g.effective_low_power() {
+                                Duration::from_secs(120)
+                            } else {
+                                Duration::from_secs(60)
+                            };
+                            let remaining = match g.last_push_at {
+                                Some(last_push) => {
+                                    let elapsed = last_push.elapsed();
+                                    if elapsed < interval {
+                                        interval - elapsed
+                                    } else {
+                                        interval
+                                    }
+                                }
+                                None => interval,
+                            };
+                            (false, remaining)
                         } else {
                             let shift = g.disconnected_streak.min(3);
-                            Duration::from_secs((15u64 << shift).min(120))
+                            (false, Duration::from_secs((15u64 << shift).min(120)))
                         }
                     };
-                    let (lock, cvar) = &svc.poll_signal;
-                    if let Ok(guard) = lock.lock() {
-                        if *guard == seen_gen {
-                            let _ = cvar.wait_timeout(guard, wait_dur);
+
+                    if is_paused {
+                        // Park indefinitely via Condvar::wait (0 wakeups while hidden/paused).
+                        let (lock, cvar) = &svc.poll_signal;
+                        if let Ok(mut guard) = lock.lock() {
+                            while !svc.shutdown.load(Ordering::SeqCst)
+                                && svc.inner.lock().map(|g| g.paused).unwrap_or(false)
+                            {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(e) => e.into_inner(),
+                                };
+                            }
+                        }
+                        if svc.shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if svc.force_poll.swap(false, Ordering::AcqRel) {
+                            svc.sync_battery_saver();
+                            svc.refresh_state_from_plugin();
+                        }
+                        continue;
+                    }
+
+                    if svc.force_poll.swap(false, Ordering::AcqRel) {
+                        svc.refresh_state_from_plugin();
+                        continue;
+                    }
+
+                    let deadline = Instant::now() + wait_dur;
+                    let mut should_poll = false;
+                    {
+                        let (lock, cvar) = &svc.poll_signal;
+                        if let Ok(mut guard) = lock.lock() {
+                            let mut seen_gen = *guard;
+                            loop {
+                                if svc.shutdown.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                if svc.inner.lock().map(|g| g.paused).unwrap_or(false) {
+                                    break;
+                                }
+                                if svc.force_poll.swap(false, Ordering::AcqRel) {
+                                    should_poll = true;
+                                    break;
+                                }
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    let deferred = svc.inner.lock().ok().and_then(|g| {
+                                        if !g.is_connected_to_plugin {
+                                            return None;
+                                        }
+                                        let interval = if g.effective_low_power() {
+                                            Duration::from_secs(120)
+                                        } else {
+                                            Duration::from_secs(60)
+                                        };
+                                        let last_push = g.last_push_at?;
+                                        let elapsed = last_push.elapsed();
+                                        if elapsed < interval {
+                                            Some(interval - elapsed)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if deferred.is_some() {
+                                        // Fresh push arrived during sleep; recompute deadline.
+                                        break;
+                                    }
+                                    should_poll = true;
+                                    break;
+                                }
+                                if *guard != seen_gen {
+                                    seen_gen = *guard;
+                                    continue;
+                                }
+                                let rem = deadline.saturating_duration_since(now);
+                                let (next_guard, _) = match cvar.wait_timeout(guard, rem) {
+                                    Ok(res) => res,
+                                    Err(e) => e.into_inner(),
+                                };
+                                guard = next_guard;
+                            }
                         }
                     }
+
                     if svc.shutdown.load(Ordering::SeqCst) {
                         break;
                     }
-                    svc.refresh_state_from_plugin();
+                    if should_poll {
+                        svc.sync_battery_saver();
+                        svc.refresh_state_from_plugin();
+                    }
                 }
             })
             .ok();
     }
 
     pub fn refresh_state_from_plugin(&self) {
+        if self.refresh_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _in_flight = InFlightGuard(&self.refresh_in_flight);
+        let started_at = Instant::now();
+
         let res = http_loopback_request(
             self.bridge_port,
             "GET",
             "/api/state",
             &self.bridge_token,
             None,
-            Duration::from_millis(2500),
+            POLL_HTTP_TIMEOUT,
         );
 
         match res {
@@ -1027,39 +1340,70 @@ impl BridgeService {
                     if let Ok(mut g) = self.inner.lock() {
                         g.disconnected_streak = 0;
                     }
-                    self.apply_plugin_snapshot(snap);
+                    self.apply_plugin_snapshot_internal(snap, false);
                     return;
                 }
             }
             _ => {}
         }
 
-        let changed = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|mut g| {
-                g.disconnected_streak = g.disconnected_streak.saturating_add(1).min(10);
-                if g.is_connected_to_plugin {
-                    g.is_connected_to_plugin = false;
-                    Some(g.to_payload(None))
-                } else {
-                    None
-                }
-            });
+        let changed = self.inner.lock().ok().and_then(|mut g| {
+            // Fresh push arrived while our poll was in flight: prevent false disconnect.
+            if g.last_contact_at.is_some_and(|t| t >= started_at) {
+                return None;
+            }
+            g.disconnected_streak = g.disconnected_streak.saturating_add(1).min(10);
+            let mut state_changed = false;
+            if g.is_connected_to_plugin {
+                g.is_connected_to_plugin = false;
+                state_changed = true;
+            }
+            if g.prune_plugin_approvals() {
+                state_changed = true;
+            }
+            if state_changed {
+                Some(g.to_payload(None))
+            } else {
+                None
+            }
+        });
         if let Some(payload) = changed {
             self.emit_state(payload);
         }
     }
 
     pub fn apply_plugin_snapshot(&self, snap: DshBridgeSnapshot) {
+        self.apply_plugin_snapshot_internal(snap, false);
+    }
+
+    fn apply_plugin_snapshot_internal(&self, snap: DshBridgeSnapshot, from_push: bool) {
         let mut emit_payload: Option<BridgeStatePayload> = None;
         let mut should_wave = false;
         let mut should_flush_cache = false;
 
         if let Ok(mut g) = self.inner.lock() {
+            let now = Instant::now();
+            g.prune_expired_tombstones(now);
+
+            // Reject stale snapshots within 30s backward window while allowing same-ms
+            // escalation pushes (ts == last_ts) and >30s NTP clock rollbacks.
+            if let Some(ts) = snap.timestamp.filter(|v| v.is_finite() && *v > 0.0) {
+                if let Some(last_ts) = g.last_applied_snapshot_ts {
+                    let backward = last_ts - ts;
+                    if backward > 0.0 && backward <= stale_backward_window(last_ts) {
+                        return;
+                    }
+                }
+                g.last_applied_snapshot_ts = Some(ts);
+            }
+
             let mut changed = false;
             let next_connected = snap.connected.unwrap_or(true);
+            g.last_contact_at = Some(now);
+            if from_push {
+                g.last_push_at = Some(now);
+            }
+
             if next_connected {
                 g.disconnected_streak = 0;
                 if g.latest_notice.is_some() {
@@ -1069,6 +1413,9 @@ impl BridgeService {
             }
             if g.is_connected_to_plugin != next_connected {
                 g.is_connected_to_plugin = next_connected;
+                changed = true;
+            }
+            if !next_connected && g.prune_plugin_approvals() {
                 changed = true;
             }
             if let Some(cc) = snap.client_connected {
@@ -1094,38 +1441,41 @@ impl BridgeService {
                 let prev_updated_at: HashMap<String, f64> =
                     g.sessions.iter().map(|s| (s.id.clone(), s.updated_at)).collect();
 
-                let mut mapped: Vec<SessionActivity> = wire_sessions
-                    .into_iter()
-                    .map(|w| {
-                        let is_muted = g.muted_session_ids.contains(&w.id)
-                            || w.is_muted.unwrap_or(false);
-                        let updated_at = w
-                            .updated_at
-                            .or_else(|| prev_updated_at.get(&w.id).copied())
-                            .unwrap_or(0.0);
-                        SessionActivity {
-                            id: w.id,
-                            title: w.title.unwrap_or_else(|| "DeepSeek 会话".to_string()),
-                            subtitle: w
-                                .subtitle
-                                .unwrap_or_else(|| "点击在 DeepSeek Harness 打开".to_string()),
-                            status: w
-                                .status
-                                .as_deref()
-                                .map(SessionStatus::from_wire_str)
-                                .unwrap_or(SessionStatus::Idle),
-                            updated_at,
-                            workspace_name: w.workspace_name,
-                            tool_name: w.tool_name,
-                            error_message: w.error_message,
-                            is_unread: w.is_unread.unwrap_or(false),
-                            is_muted,
-                            is_welcome_card: false,
-                            is_waiting_approval: w.is_waiting_approval.unwrap_or(false),
-                            has_canonical_title: w.has_canonical_title.unwrap_or(false),
-                        }
-                    })
-                    .collect();
+                let mut seen_session_ids = HashSet::new();
+                let mut mapped: Vec<SessionActivity> = Vec::new();
+                for w in wire_sessions {
+                    if w.id.is_empty() || !seen_session_ids.insert(w.id.clone()) {
+                        continue;
+                    }
+                    let is_muted =
+                        g.muted_session_ids.contains(&w.id) || w.is_muted.unwrap_or(false);
+                    let updated_at = w
+                        .updated_at
+                        .filter(|v| v.is_finite())
+                        .or_else(|| prev_updated_at.get(&w.id).copied())
+                        .unwrap_or(0.0);
+                    mapped.push(SessionActivity {
+                        id: w.id,
+                        title: w.title.unwrap_or_else(|| "DeepSeek 会话".to_string()),
+                        subtitle: w
+                            .subtitle
+                            .unwrap_or_else(|| "点击在 DeepSeek Harness 打开".to_string()),
+                        status: w
+                            .status
+                            .as_deref()
+                            .map(SessionStatus::from_wire_str)
+                            .unwrap_or(SessionStatus::Idle),
+                        updated_at,
+                        workspace_name: w.workspace_name,
+                        tool_name: w.tool_name,
+                        error_message: w.error_message,
+                        is_unread: w.is_unread.unwrap_or(false),
+                        is_muted,
+                        is_welcome_card: false,
+                        is_waiting_approval: w.is_waiting_approval.unwrap_or(false),
+                        has_canonical_title: w.has_canonical_title.unwrap_or(false),
+                    });
+                }
 
                 if !prev_updated_at.is_empty()
                     && mapped.iter().any(|s| !prev_updated_at.contains_key(&s.id))
@@ -1162,9 +1512,20 @@ impl BridgeService {
                     .iter()
                     .map(|a| (a.id.clone(), a.created_at))
                     .collect();
-                let mut combined: Vec<PendingApprovalRequest> = wire_approvals
-                    .into_iter()
-                    .map(|a| {
+                let plugin_cap = MAX_PENDING_APPROVALS.saturating_sub(existing_demo.len());
+                let mut seen_approval_ids = HashSet::new();
+                let mut combined: Vec<PendingApprovalRequest> = Vec::new();
+                if next_connected {
+                    for a in wire_approvals {
+                        if combined.len() >= plugin_cap {
+                            break;
+                        }
+                        if a.id.is_empty()
+                            || g.recently_resolved_approvals.contains_key(&a.id)
+                            || !seen_approval_ids.insert(a.id.clone())
+                        {
+                            continue;
+                        }
                         let summary = a
                             .summary
                             .clone()
@@ -1172,9 +1533,10 @@ impl BridgeService {
                         let detail = a.detail.unwrap_or_else(|| summary.clone());
                         let created_at = a
                             .created_at
+                            .filter(|v| v.is_finite())
                             .or_else(|| prev_created_at.get(&a.id).copied())
                             .unwrap_or(0.0);
-                        PendingApprovalRequest {
+                        combined.push(PendingApprovalRequest {
                             id: a.id,
                             conversation_id: a.conversation_id,
                             conversation_title: a
@@ -1191,10 +1553,11 @@ impl BridgeService {
                             allow_label: a.allow_label.unwrap_or_else(|| "允许本次".to_string()),
                             deny_label: a.deny_label.unwrap_or_else(|| "拒绝".to_string()),
                             always_allow_label: a.always_allow_label,
-                        }
-                    })
-                    .collect();
+                        });
+                    }
+                }
                 combined.extend(existing_demo);
+                combined.truncate(MAX_PENDING_APPROVALS);
 
                 if g.pending_approvals != combined {
                     g.pending_approvals = combined;
@@ -1264,7 +1627,9 @@ impl BridgeService {
                 Duration::from_secs(8),
             ) {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
-                    if (200..300).contains(&status) && val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    if (200..300).contains(&status)
+                        && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                    {
                         let sid = val
                             .get("sessionId")
                             .and_then(|v| v.as_str())
@@ -1280,8 +1645,7 @@ impl BridgeService {
                         if let Some(payload) = cleared_notice {
                             self.emit_state(payload);
                         }
-                        let svc = Arc::clone(self);
-                        std::thread::spawn(move || svc.refresh_state_from_plugin());
+                        self.request_refresh();
                         return QuickChatResult {
                             ok: true,
                             session_id: Some(sid),
@@ -1289,19 +1653,22 @@ impl BridgeService {
                             clipboard_fallback_text: None,
                         };
                     }
-                    if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()) {
-                        return QuickChatResult {
-                            ok: false,
-                            session_id: None,
-                            error: Some(err_msg.to_string()),
-                            clipboard_fallback_text: None,
-                        };
+                    // Only skip clipboard fallback on client validation errors (400/413/422).
+                    if matches!(status, 400 | 413 | 422) {
+                        if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()) {
+                            return QuickChatResult {
+                                ok: false,
+                                session_id: None,
+                                error: Some(err_msg.to_string()),
+                                clipboard_fallback_text: None,
+                            };
+                        }
                     }
                 }
             }
         }
 
-        // Offline fallback: copy prompt + attachments directly to OS clipboard in Rust & open DSH.
+        // Offline / auth / server error fallback: copy prompt + attachments to OS clipboard & open DSH.
         let mut fallback = trimmed;
         if !attachments.is_empty() {
             let joined = attachments.join("\n");
@@ -1322,7 +1689,7 @@ impl BridgeService {
             g.latest_notice = Some(notice);
         }
         self.emit_state(self.snapshot());
-        self.open_dsh(None);
+        self.open_dsh(None, None);
 
         QuickChatResult {
             ok: clipboard_ok,
@@ -1347,7 +1714,7 @@ impl BridgeService {
             if decision == "open" {
                 let conv_id = g.pending_approvals[pos].conversation_id.clone();
                 drop(g);
-                self.open_dsh(Some(conv_id));
+                self.open_dsh(Some(conv_id), None);
                 return;
             }
             let req = g.pending_approvals.remove(pos);
@@ -1361,8 +1728,11 @@ impl BridgeService {
                         s.status = SessionStatus::Idle;
                         s.subtitle = "模拟审核已拒绝 ✕".to_string();
                     }
-                    g.mark_cache_dirty();
                 }
+            } else {
+                let now = Instant::now();
+                g.prune_expired_tombstones(now);
+                g.recently_resolved_approvals.insert(req.id.clone(), now);
             }
             (req, g.to_payload(None))
         };
@@ -1389,17 +1759,19 @@ impl BridgeService {
                         Duration::from_secs(4),
                     );
                 }
-                svc.refresh_state_from_plugin();
+                svc.request_refresh();
             });
         }
     }
 
-    pub fn open_dsh(&self, conversation_id: Option<String>) {
+    pub fn open_dsh(&self, conversation_id: Option<String>, fallback_pid: Option<u32>) {
         let mut emit_payload: Option<BridgeStatePayload> = None;
+        let mut dirty_cache = false;
         let mut skip_remote_focus = false;
 
         let mut welcome_dismissed: Option<BridgeStatePayload> = None;
         if let Some(ref id) = conversation_id {
+            let is_ephemeral = id.starts_with("welcome-") || id.starts_with("demo-");
             if let Ok(mut g) = self.inner.lock() {
                 if let Some(pos) = g.sessions.iter().position(|s| s.id == *id) {
                     if g.sessions[pos].is_welcome_card {
@@ -1410,7 +1782,10 @@ impl BridgeService {
                         if g.sessions[pos].status == SessionStatus::Review {
                             g.sessions[pos].status = SessionStatus::Idle;
                         }
-                        g.mark_cache_dirty();
+                        if !is_ephemeral {
+                            g.mark_cache_dirty();
+                            dirty_cache = true;
+                        }
                         emit_payload = Some(g.to_payload(None));
                     }
                 }
@@ -1419,21 +1794,26 @@ impl BridgeService {
                 self.emit_state(payload);
                 return;
             }
-            if id.starts_with("welcome-") || id.starts_with("demo-") {
+            if is_ephemeral {
                 skip_remote_focus = true;
             }
         }
 
-        if let Some(payload) = emit_payload {
+        if dirty_cache {
             self.notify_cache();
+        }
+        if let Some(payload) = emit_payload {
             self.emit_state(payload);
         }
 
-        // Open registered dsh:// scheme only when present (avoids OS "no app" error popups).
+        // Open registered dsh:// scheme, falling back to focusing the parent DSH window.
+        let pid = fallback_pid.unwrap_or(self.parent_pid);
         std::thread::Builder::new()
             .name("whale-open-dsh".to_string())
-            .spawn(|| {
-                let _ = platform::open_dsh_scheme();
+            .spawn(move || {
+                if !platform::open_dsh_scheme() && pid > 4 {
+                    let _ = platform::focus_process_window(pid);
+                }
             })
             .ok();
 
@@ -1463,7 +1843,8 @@ impl BridgeService {
     }
 
     pub fn toggle_mute_session(&self, session_id: &str) {
-        let payload = {
+        let is_ephemeral = session_id.starts_with("demo-") || session_id.starts_with("welcome-");
+        let (payload, dirty_cache) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
@@ -1473,13 +1854,19 @@ impl BridgeService {
                 g.muted_session_ids.insert(session_id.to_string());
             }
             let muted = g.muted_session_ids.contains(session_id);
+            let mut dirty = false;
             if let Some(s) = g.sessions.iter_mut().find(|s| s.id == session_id) {
                 s.is_muted = muted;
-                g.mark_cache_dirty();
+                if !is_ephemeral {
+                    g.mark_cache_dirty();
+                    dirty = true;
+                }
             }
-            g.to_payload(None)
+            (g.to_payload(None), dirty)
         };
-        self.notify_cache();
+        if dirty_cache {
+            self.notify_cache();
+        }
         self.emit_state(payload);
     }
 
@@ -1853,5 +2240,166 @@ mod tests {
             "expected remaining timeout near 8s, got {:?}",
             rem
         );
+    }
+
+    #[test]
+    fn post_state_merges_dedupes_caps_and_rejects_stale_timestamps() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let svc = BridgeService::new(&RuntimeConfig {
+            bridge_port: 47829,
+            push_port: port,
+            parent_pid: 0,
+            bridge_token: "state-test-tok".to_string(),
+        });
+        svc.inject_welcome_card("小鲸娘");
+
+        let last_emitted = Arc::new(Mutex::new(None::<BridgeStatePayload>));
+        let last_emitted_cb = Arc::clone(&last_emitted);
+        svc.set_callbacks(
+            Arc::new(move |payload| {
+                if let Ok(mut g) = last_emitted_cb.lock() {
+                    *g = Some(payload);
+                }
+            }),
+            Arc::new(|_, _| {}),
+        );
+
+        let post_state = |body: &str| {
+            let svc_ref = Arc::clone(&svc);
+            let listener_clone = listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener_clone.accept().unwrap();
+                svc_ref.handle_push_connection(stream);
+            });
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!(
+                "POST /state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Whale-Token: state-test-tok\r\nContent-Length: {}\r\n\r\n{}",
+                port,
+                body.len(),
+                body
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            server.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"));
+        };
+
+        // Initial push with duplicate session IDs and ts=1700000100.0
+        post_state(
+            r#"{"connected":true,"timestamp":1700000100.0,"sessions":[{"id":"s1","title":"First","status":"running","updatedAt":100},{"id":"s1","title":"Dup","status":"idle","updatedAt":90}]}"#,
+        );
+        let snap1 = svc.snapshot();
+        assert!(snap1.connected);
+        assert_eq!(snap1.sessions.iter().filter(|s| s.id == "s1").count(), 1);
+        assert!(snap1.sessions.iter().any(|s| s.is_welcome_card));
+
+        // Stale snapshot (5 seconds older, within 30s backward window) must be rejected.
+        post_state(
+            r#"{"connected":true,"timestamp":1700000095.0,"sessions":[{"id":"s-stale","title":"Stale","status":"failed","updatedAt":95}]}"#,
+        );
+        let snap2 = svc.snapshot();
+        assert!(snap2.sessions.iter().any(|s| s.id == "s1"));
+        assert!(!snap2.sessions.iter().any(|s| s.id == "s-stale"));
+
+        // Same-ms escalation push (ts == 1700000100.0) must be accepted.
+        post_state(
+            r#"{"connected":true,"timestamp":1700000100.0,"escalation":{"status":"review","sessionId":"s1","title":"First"}}"#,
+        );
+        let emitted = last_emitted.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            emitted.escalation.as_ref().map(|e| e.status.as_str()),
+            Some("review")
+        );
+
+        // Malformed JSON must return 400 Bad Request before acking 200 OK.
+        let svc_ref = Arc::clone(&svc);
+        let listener_clone = listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener_clone.accept().unwrap();
+            svc_ref.handle_push_connection(stream);
+        });
+        let bad_body = "{not-valid-json";
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "POST /state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Whale-Token: state-test-tok\r\nContent-Length: {}\r\n\r\n{}",
+            port,
+            bad_body.len(),
+            bad_body
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        server.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"));
+    }
+
+    #[test]
+    fn approval_tombstone_prevents_resurrection_and_disconnect_prunes() {
+        let svc = BridgeService::new(&RuntimeConfig {
+            bridge_port: 1, // unreachable; approval POST will fail harmlessly in background
+            push_port: 0,
+            parent_pid: 0,
+            bridge_token: "tomb-tok".to_string(),
+        });
+        svc.simulate_approval();
+
+        let snap_with_approvals: DshBridgeSnapshot = serde_json::from_str(
+            r#"{
+                "connected": true,
+                "timestamp": 1700000200.0,
+                "pendingApprovals": [
+                    {"id":"ap-1","conversationId":"c1","summary":"run test"},
+                    {"id":"ap-1","conversationId":"c1","summary":"dup"},
+                    {"id":"ap-2","conversationId":"c2","summary":"build"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        svc.apply_plugin_snapshot(snap_with_approvals);
+        let s1 = svc.snapshot();
+        assert_eq!(
+            s1.pending_approvals
+                .iter()
+                .filter(|a| a.source == ApprovalSource::DshPlugin)
+                .count(),
+            2
+        );
+
+        // Resolve ap-1 -> tombstoned for 5s.
+        svc.resolve_approval("ap-1", "allow");
+        assert!(!svc.snapshot().pending_approvals.iter().any(|a| a.id == "ap-1"));
+
+        // Re-applying snapshot containing ap-1 within 5s must NOT resurrect ap-1.
+        let repeat_snap: DshBridgeSnapshot = serde_json::from_str(
+            r#"{
+                "connected": true,
+                "timestamp": 1700000201.0,
+                "pendingApprovals": [
+                    {"id":"ap-1","conversationId":"c1","summary":"run test"},
+                    {"id":"ap-2","conversationId":"c2","summary":"build"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        svc.apply_plugin_snapshot(repeat_snap);
+        let s2 = svc.snapshot();
+        assert!(!s2.pending_approvals.iter().any(|a| a.id == "ap-1"));
+        assert!(s2.pending_approvals.iter().any(|a| a.id == "ap-2"));
+
+        // Disconnecting prunes DshPlugin approvals while preserving Demo approvals.
+        let disc_snap: DshBridgeSnapshot = serde_json::from_str(
+            r#"{"connected": false, "timestamp": 1700000202.0}"#,
+        )
+        .unwrap();
+        svc.apply_plugin_snapshot(disc_snap);
+        let s3 = svc.snapshot();
+        assert!(!s3.connected);
+        assert!(s3
+            .pending_approvals
+            .iter()
+            .all(|a| a.source == ApprovalSource::Demo));
+        assert_eq!(s3.pending_approvals.len(), 1);
     }
 }

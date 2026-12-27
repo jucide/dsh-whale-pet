@@ -136,6 +136,10 @@ check('AppIcon.icns exists & non-empty', existsSync(icns) && statSync(icns).size
 const plistText = readFileSync(join(APP, 'Contents', 'Info.plist'), 'utf8')
 check('Bundle ID is com.deepseek.dsh.whalepet', plistText.includes('com.deepseek.dsh.whalepet'))
 check('LSUIElement enabled', plistText.includes('<key>LSUIElement</key>'))
+check('Info.plist CFBundleShortVersionString matches package.json version',
+  plistText.includes(`<key>CFBundleShortVersionString</key>\n  <string>${pkg.version}</string>`) ||
+  new RegExp(`<key>CFBundleShortVersionString</key>\\s*<string>${pkg.version.replace(/\./g, '\\.')}</string>`).test(plistText),
+  `v${pkg.version}`)
 
 for (const skin of ['whale-chan', 'sakura-whale', 'starlight-whale', 'snow-beluga']) {
   const sp = join(APP, 'Contents', 'Resources', 'Sprites', `${skin}-spritesheet-v3.png`)
@@ -294,6 +298,12 @@ check('Blocks DNS-rebinding Host header with 403', rebindQc.status === 403)
 const badUrl = await httpJson(TEST_BRIDGE_PORT, 'GET', '//foo:bar', null, AUTH_HDR)
 check('Rejects malformed URL //foo:bar with 400 (no host crash)', badUrl.status === 400)
 
+// Crafted non-primitive JSON payload ({ toString: null }) & >256KB DoS payload
+const craftedQc = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/quick-chat', { prompt: { toString: null }, attachments: [{ toString: null }] }, AUTH_HDR)
+check('Handles crafted {toString:null} JSON without host crash', craftedQc.status === 400 && craftedQc.json.ok === false, `status=${craftedQc.status}`)
+const hugeQc = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/quick-chat', { prompt: 'x'.repeat(270 * 1024) }, AUTH_HDR)
+check('Rejects >256KB POST /api/quick-chat with 413 Payload Too Large', hugeQc.status === 413, `status=${hugeQc.status}`)
+
 const state1 = await httpJson(TEST_BRIDGE_PORT, 'GET', '/api/state', null, AUTH_HDR)
 check('Syncs top-level session with canonical title', state1.json.sessions.some((s) => s.id === 'sess-main-1' && s.title === '重构核心引擎'))
 check('Filters out subagent child session automatically', !state1.json.sessions.some((s) => s.id === 'sess-subagent-1'))
@@ -347,6 +357,38 @@ if (sseRoute) {
   const focusRes = await httpJson(TEST_BRIDGE_PORT, 'POST', '/api/focus', { sessionId: 'sess-main-1', skipOpen: true }, AUTH_HDR)
   check('POST /api/focus delivers open-session over SSE (zero Accessibility needed)',
     focusRes.status === 200 && focusRes.json.delivered === 1 && sseWrites.some((w) => w.includes('"open-session"') && w.includes('sess-main-1')))
+
+  // Cross-origin or missing-Host Origin SSE request must be rejected with 403
+  let badOriginStatus = 0
+  sseRoute.handler(
+    { method: 'GET', headers: { origin: 'https://evil.example', host: '127.0.0.1:47829' }, on() {} },
+    { writableEnded: false, destroyed: false, writeHead(code) { badOriginStatus = code }, write() {}, end() { this.writableEnded = true } },
+  )
+  let missingHostOriginStatus = 0
+  sseRoute.handler(
+    { method: 'GET', headers: { origin: 'http://127.0.0.1:47829' }, on() {} },
+    { writableEnded: false, destroyed: false, writeHead(code) { missingHostOriginStatus = code }, write() {}, end() { this.writableEnded = true } },
+  )
+  check('SSE route blocks cross-origin and missing-Host Origin requests with 403',
+    badOriginStatus === 403 && missingHostOriginStatus === 403,
+    `cross=${badOriginStatus}, missingHost=${missingHostOriginStatus}`)
+
+  // SSE client cap (16 max) rejects excess connections with 503
+  const extraClients = []
+  const closeHandlers = []
+  for (let i = 0; i < 15; i++) {
+    const cReq = { method: 'GET', headers: {}, on(ev, fn) { if (ev === 'close') closeHandlers.push(fn) } }
+    const cRes = { writableEnded: false, destroyed: false, writeHead() {}, write() {}, end() { this.writableEnded = true } }
+    sseRoute.handler(cReq, cRes)
+    extraClients.push(cRes)
+  }
+  let capStatus = 0
+  sseRoute.handler(
+    { method: 'GET', headers: {}, on() {} },
+    { writableEnded: false, destroyed: false, writeHead(code) { capStatus = code }, write() {}, end() { this.writableEnded = true } },
+  )
+  for (const fn of closeHandlers) fn()
+  check('SSE route enforces 16-client cap and rejects 17th with 503', capStatus === 503, `status=${capStatus}`)
 }
 
 // Verify push delivery occurred

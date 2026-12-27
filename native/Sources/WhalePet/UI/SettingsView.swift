@@ -8,6 +8,7 @@ struct SettingsView: View {
 
     @State private var importMessage: String? = nil
     @State private var importError: String? = nil
+    @State private var petPendingDelete: PetDescriptor? = nil
 
     init(controller: PetOverlayController) {
         self.controller = controller
@@ -16,6 +17,9 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        let clientActive = bridge.isConnectedToPlugin && bridge.isClientBridgeConnected
+        let isHiddenMode = controller.settings.visibilityMode == .hidden
+
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(spacing: 12) {
@@ -43,7 +47,7 @@ struct SettingsView: View {
                             ForEach(catalog.pets) { pet in
                                 PetCardItem(
                                     pet: pet,
-                                    isSelected: !controller.settings.pureMiniMode && controller.settings.selectedPetId == pet.id,
+                                    isSelected: !controller.settings.pureMiniMode && controller.currentPet?.id == pet.id,
                                     onSelect: {
                                         controller.settings.pureMiniMode = false
                                         controller.settings.selectedPetId = pet.id
@@ -51,11 +55,7 @@ struct SettingsView: View {
                                         controller.triggerTransientAnimation(.waving, duration: 1.4)
                                     },
                                     onDelete: pet.isBuiltIn ? nil : {
-                                        catalog.deleteCustomPet(pet)
-                                        if controller.settings.selectedPetId == pet.id {
-                                            controller.settings.selectedPetId = "whale-chan"
-                                            controller.refreshAnimationLoop(force: true)
-                                        }
+                                        petPendingDelete = pet
                                     }
                                 )
                             }
@@ -90,6 +90,13 @@ struct SettingsView: View {
                             } label: {
                                 Label("打开图集目录", systemImage: "folder")
                             }
+                            Button {
+                                importMessage = nil
+                                importError = nil
+                                catalog.reload()
+                            } label: {
+                                Label("刷新列表", systemImage: "arrow.clockwise")
+                            }
                         }
                         if let msg = importMessage { Text(msg).font(.caption).foregroundStyle(.green) }
                         if let err = importError { Text(err).font(.caption).foregroundStyle(.red) }
@@ -102,16 +109,16 @@ struct SettingsView: View {
                         HStack {
                             Text("小鲸娘尺寸")
                             Spacer()
-                            Text("\(Int(controller.settings.mascotWidthPx)) px").monospacedDigit().foregroundStyle(.secondary)
+                            Text("\(Int(controller.settings.mascotWidthPx.rounded())) px").monospacedDigit().foregroundStyle(.secondary)
                         }
                         Slider(value: $controller.settings.mascotWidthPx, in: 80...224, step: 4)
 
                         HStack {
                             Text("液态毛玻璃不透明度（越小越通透）")
                             Spacer()
-                            Text("\(Int(controller.settings.glassTintOpacity * 100))%").monospacedDigit().foregroundStyle(.secondary)
+                            Text("\(Int((controller.settings.glassTintOpacity * 100).rounded()))%").monospacedDigit().foregroundStyle(.secondary)
                         }
-                        Slider(value: $controller.settings.glassTintOpacity, in: 0.05...0.65, step: 0.02)
+                        Slider(value: $controller.settings.glassTintOpacity, in: 0.05...0.65, step: 0.01)
 
                         Picker("显示模式", selection: $controller.settings.visibilityMode) {
                             ForEach(PetVisibilityMode.allCases) { mode in
@@ -138,7 +145,7 @@ struct SettingsView: View {
                         HStack {
                             Label(
                                 bridge.isConnectedToPlugin
-                                    ? "Cordis 插件直连正常（127.0.0.1:\(bridge.bridgePort)）"
+                                    ? "DeepSeek Harness 插件直连正常（127.0.0.1:\(bridge.bridgePort)）"
                                     : "等待 DeepSeek Harness 插件宿主连接（端口 \(bridge.bridgePort)）",
                                 systemImage: bridge.isConnectedToPlugin ? "bolt.horizontal.circle.fill" : "clock"
                             )
@@ -153,24 +160,25 @@ struct SettingsView: View {
 
                         HStack {
                             Label(
-                                bridge.isClientBridgeConnected
+                                clientActive
                                     ? "免授权原生会话跳转：已直连 DeepSeek Harness 前端（无需系统辅助功能权限）"
                                     : "免授权原生会话跳转：待前端页面就绪后自动直连（无需系统权限）",
-                                systemImage: bridge.isClientBridgeConnected ? "checkmark.shield.fill" : "sparkles"
+                                systemImage: clientActive ? "checkmark.shield.fill" : "sparkles"
                             )
                             .font(.caption)
-                            .foregroundStyle(bridge.isClientBridgeConnected ? .green : .secondary)
+                            .foregroundStyle(clientActive ? .green : .secondary)
                             Spacer()
                         }
 
                         Divider()
 
-                        Text("一键预览小鲸娘全部动作与审核弹窗：")
+                        Text(isHiddenMode ? "当前为「已隐藏」模式，切回常驻桌面或按需唤出后可预览动作：" : "一键预览小鲸娘全部动作与审核弹窗：")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
                         HStack(spacing: 6) {
                             StatePreviewChip("待机") {
+                                bridge.clearDemoApprovals()
                                 bridge.simulateState(.idle, title: "", subtitle: "")
                                 controller.triggerTransientAnimation(.idle, duration: 0.1)
                             }
@@ -190,6 +198,7 @@ struct SettingsView: View {
                                 bridge.simulateState(.failed, title: "命令执行失败", subtitle: "执行出错: Exit code 1")
                             }
                         }
+                        .disabled(isHiddenMode)
                     }
                     .padding(6)
                 }
@@ -197,6 +206,34 @@ struct SettingsView: View {
             .padding(20)
         }
         .frame(minWidth: 550, minHeight: 580)
+        .onAppear {
+            catalog.reload()
+        }
+        .confirmationDialog(
+            "确认删除自定义皮肤「\(petPendingDelete?.displayName ?? "")」？",
+            isPresented: Binding(
+                get: { petPendingDelete != nil },
+                set: { if !$0 { petPendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("永久删除", role: .destructive) {
+                guard let target = petPendingDelete else { return }
+                petPendingDelete = nil
+                importMessage = nil
+                importError = nil
+                catalog.deleteCustomPet(target)
+                if controller.settings.selectedPetId == target.id {
+                    controller.settings.selectedPetId = "whale-chan"
+                    controller.refreshAnimationLoop(force: true)
+                }
+            }
+            Button("取消", role: .cancel) {
+                petPendingDelete = nil
+            }
+        } message: {
+            Text("该皮肤文件将从本地图集目录中移除，无法恢复。")
+        }
     }
 
     private func importCustomPet() {
@@ -242,6 +279,11 @@ private struct PetCardItem: View {
                             .interpolation(.none)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
+                            .frame(height: 58)
+                    } else {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 24))
+                            .foregroundStyle(.secondary)
                             .frame(height: 58)
                     }
                     Text(pet.displayName).font(.system(size: 12, weight: .semibold)).lineLimit(1)

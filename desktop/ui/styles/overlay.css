@@ -85,6 +85,7 @@ body {
 
 #overlay-root[data-expand="up"] #auxiliary-surfaces {
   order: 1;
+  justify-content: flex-end;
 }
 
 #overlay-root[data-expand="up"] #pet-and-pill-stack {
@@ -97,6 +98,7 @@ body {
 
 #overlay-root[data-expand="down"] #auxiliary-surfaces {
   order: 2;
+  justify-content: flex-start;
 }
 
 /* --- Liquid Glass Surface (specular border + multi-layer tint, zero OS Acrylic box) --- */
@@ -137,6 +139,12 @@ body {
   align-items: center;
   gap: 8px;
   width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+  isolation: isolate;
+  contain: layout style;
 }
 
 .surface-card {
@@ -181,6 +189,7 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .pet-anchor {
@@ -196,6 +205,7 @@ body {
   height: 122px;
   cursor: grab;
   touch-action: none;
+  contain: layout paint style;
 }
 
 #pet-mascot:active {
@@ -209,6 +219,7 @@ body {
 }
 
 .pet-canvas-wrap.floating {
+  will-change: transform;
   animation: gentle-float 2.1s ease-in-out infinite alternate;
 }
 
@@ -223,14 +234,18 @@ body {
 
 .pet-ground-shadow {
   position: absolute;
-  left: 22%;
-  width: 56%;
-  bottom: 2px;
-  height: 10%;
-  min-height: 8px;
+  left: 18%;
+  width: 64%;
+  bottom: 1px;
+  height: 12%;
+  min-height: 10px;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.20);
-  filter: blur(5px);
+  background: radial-gradient(
+    ellipse at center,
+    rgba(0, 0, 0, 0.24) 0%,
+    rgba(0, 0, 0, 0.09) 55%,
+    rgba(0, 0, 0, 0) 76%
+  );
   pointer-events: none;
 }
 
@@ -239,8 +254,8 @@ body {
   width: 100%;
   height: 100%;
   display: block;
-  image-rendering: pixelated;
   image-rendering: crisp-edges;
+  image-rendering: pixelated;
   pointer-events: none;
 }
 
@@ -376,10 +391,13 @@ body {
 
 /* --- Mini Control Pill --- */
 
+#pill-anchor,
 .pill-anchor {
   position: relative;
   display: flex;
   justify-content: center;
+  isolation: isolate;
+  contain: layout style;
 }
 
 #mini-pill {
@@ -468,6 +486,19 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+#approval-banner::-webkit-scrollbar {
+  width: 5px;
+}
+
+#approval-banner::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(128, 128, 140, 0.35);
 }
 
 .approval-card {
@@ -573,12 +604,23 @@ body {
   color: var(--text-primary);
 }
 
+.approval-allow:disabled,
+.approval-deny:disabled,
+.approval-open:disabled {
+  opacity: 0.55;
+  cursor: wait;
+  pointer-events: none;
+}
+
 /* --- Activity Stack --- */
 
 #activity-stack {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
 }
 
 .stack-header {
@@ -586,6 +628,7 @@ body {
   align-items: center;
   gap: 6px;
   padding: 10px 12px 2px;
+  flex-shrink: 0;
 }
 
 .stack-conn-dot {
@@ -641,6 +684,7 @@ body {
   gap: 4px;
   padding: 14px 12px 16px;
   text-align: center;
+  flex-shrink: 0;
 }
 
 .stack-empty-title {
@@ -659,6 +703,9 @@ body {
   flex-direction: column;
   gap: 6px;
   padding: 0 8px 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .stack-list.scrollable {
@@ -788,6 +835,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex: 0 0 auto;
+  max-height: 100%;
+  overflow-y: auto;
 }
 
 #qc-attachments {

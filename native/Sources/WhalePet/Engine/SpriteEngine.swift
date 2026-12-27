@@ -10,12 +10,17 @@ import Darwin
 final class SpriteCatalog: ObservableObject {
     @Published private(set) var pets: [PetDescriptor] = []
 
+    nonisolated private static let maxImageBytes: off_t = 32 * 1024 * 1024
+    nonisolated private static let maxImportDirBytes: Int64 = 50 * 1024 * 1024
+    nonisolated private static let allowedImageTypes: Set<String> = ["public.png", "org.webmproject.webp"]
+
     init() {
         reload()
     }
 
     func reload() {
         var list: [PetDescriptor] = []
+        var seenIds: Set<String> = []
 
         let builtIns: [(id: String, name: String, desc: String, file: String)] = [
             ("whale-chan", "深海小鲸娘", "DeepSeek 经典深海蓝鲸卫衣 + 银白萌发与水花呆毛", "whale-chan-spritesheet-v3.png"),
@@ -26,6 +31,7 @@ final class SpriteCatalog: ObservableObject {
 
         for item in builtIns {
             if let path = locateBuiltInSprite(filename: item.file) {
+                seenIds.insert(item.id)
                 list.append(PetDescriptor(
                     id: item.id,
                     displayName: item.name,
@@ -45,17 +51,38 @@ final class SpriteCatalog: ObservableObject {
             options: [.skipsHiddenFiles]
         ) {
             for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                if let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
-                   vals.isSymbolicLink == true {
+                var st = stat()
+                guard lstat(url.path, &st) == 0,
+                      (st.st_mode & S_IFMT) != S_IFLNK else {
                     continue
                 }
-                if let custom = loadCustomPet(at: url) {
+                if var custom = loadCustomPet(at: url) {
+                    if seenIds.contains(custom.id) {
+                        let baseSlug = "custom-\(Self.sanitizedFolderSlug(custom.folderName ?? url.lastPathComponent))"
+                        var candidate = seenIds.contains(baseSlug) ? "\(baseSlug)-2" : baseSlug
+                        var suffix = 2
+                        while seenIds.contains(candidate) {
+                            suffix += 1
+                            candidate = "\(baseSlug)-\(suffix)"
+                        }
+                        custom = PetDescriptor(
+                            id: candidate,
+                            displayName: custom.displayName,
+                            description: custom.description,
+                            spriteVersionNumber: custom.spriteVersionNumber,
+                            spritesheetFilePath: custom.spritesheetFilePath,
+                            isBuiltIn: false,
+                            folderName: custom.folderName
+                        )
+                    }
+                    seenIds.insert(custom.id)
                     list.append(custom)
                 }
             }
         }
 
         self.pets = list
+        SpriteSheetCache.shared.updatePreviewCacheLimit(catalogCount: list.count)
     }
 
     func descriptor(for id: String) -> PetDescriptor? {
@@ -69,10 +96,13 @@ final class SpriteCatalog: ObservableObject {
                 return bundled.path
             }
         }
-        let execDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let execURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        let execDir = execURL.deletingLastPathComponent()
+        let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let candidates = [
             execDir.appendingPathComponent("../Resources/Sprites/\(filename)").standardizedFileURL,
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("native/Resources/Sprites/\(filename)"),
+            cwdURL.appendingPathComponent("native/Resources/Sprites/\(filename)"),
+            cwdURL.appendingPathComponent("Resources/Sprites/\(filename)"),
         ]
         for c in candidates where FileManager.default.fileExists(atPath: c.path) {
             return c.path
@@ -95,25 +125,35 @@ final class SpriteCatalog: ObservableObject {
         return try? JSONDecoder().decode(LocalPetManifest.self, from: data)
     }
 
-    private static func containsEscapingSymlink(in folder: URL) -> Bool {
+    /// Fail-closed recursive directory safety audit: rejects ANY symlink (including dangling),
+    /// any special file (FIFO/device/socket), >500 entries, or >50 MB cumulative regular file bytes.
+    private static func containsUnsafeDirectoryEntry(in folder: URL) -> Bool {
         let canonicalFolder = folder.standardizedFileURL.resolvingSymlinksInPath()
         let folderPrefix = canonicalFolder.path.hasSuffix("/") ? canonicalFolder.path : canonicalFolder.path + "/"
         guard let enumerator = FileManager.default.enumerator(
             at: canonicalFolder,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            includingPropertiesForKeys: nil,
             options: []
         ) else {
-            return false
+            return true // Fail closed if directory cannot be enumerated
         }
         var count = 0
+        var totalBytes: Int64 = 0
         for case let itemURL as URL in enumerator {
             count += 1
             if count > 500 { return true }
-            if (try? itemURL.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
-                let target = itemURL.standardizedFileURL.resolvingSymlinksInPath()
-                if !target.path.hasPrefix(folderPrefix) {
-                    return true
-                }
+            var st = stat()
+            guard lstat(itemURL.path, &st) == 0 else { return true }
+            let kind = st.st_mode & S_IFMT
+            // Reject ALL symlinks (including dangling ones) and all special files
+            guard kind == S_IFREG || kind == S_IFDIR else { return true }
+            let resolved = itemURL.standardizedFileURL.resolvingSymlinksInPath()
+            if !resolved.path.hasPrefix(folderPrefix) {
+                return true
+            }
+            if kind == S_IFREG {
+                totalBytes += Int64(max(0, st.st_size))
+                if totalBytes > maxImportDirBytes { return true }
             }
         }
         return false
@@ -138,6 +178,40 @@ final class SpriteCatalog: ObservableObject {
         return slug
     }
 
+    /// Single-open ImageIO validator & optional decoder: enforces lstat regular file, <= 32 MB, PNG/WebP UTI,
+    /// non-cached decode (`kCGImageSourceShouldCache: false`), and exact V1/V2/V3 dimensions.
+    nonisolated static func inspectAndDecodeImage(at url: URL, decode: Bool) -> (version: PetSpriteVersion, uti: String, image: CGImage?)? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0, st.st_size <= maxImageBytes else {
+            return nil
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let uti = CGImageSourceGetType(src) as String?,
+              allowedImageTypes.contains(uti),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              let headerVersion = PetSpriteVersion.detect(width: w, height: h) else {
+            return nil
+        }
+        guard decode else {
+            return (headerVersion, uti, nil)
+        }
+        let decodeOpts: CFDictionary = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let cg = CGImageSourceCreateImageAtIndex(src, 0, decodeOpts),
+              let decodedVersion = PetSpriteVersion.detect(width: cg.width, height: cg.height),
+              decodedVersion == headerVersion else {
+            return nil
+        }
+        return (decodedVersion, uti, cg)
+    }
+
+    nonisolated static func inspectImageVersion(at url: URL) -> PetSpriteVersion? {
+        inspectAndDecodeImage(at: url, decode: false)?.version
+    }
+
     private func loadCustomPet(at url: URL) -> PetDescriptor? {
         let fm = FileManager.default
         var st = stat()
@@ -154,27 +228,33 @@ final class SpriteCatalog: ObservableObject {
                 return nil
             }
             let manifest = Self.readConfinedManifest(in: url, folderPrefix: folderPrefix)
-            let sheetURL: URL? = {
+            let sheetMatch: (URL, PetSpriteVersion)? = {
                 if let rel = manifest?.spritesheetPath {
                     let candidate = url.appendingPathComponent(rel).standardizedFileURL.resolvingSymlinksInPath()
                     var sst = stat()
-                    if candidate.path.hasPrefix(folderPrefix), lstat(candidate.path, &sst) == 0, (sst.st_mode & S_IFMT) == S_IFREG {
-                        return candidate
+                    if candidate.path.hasPrefix(folderPrefix),
+                       lstat(candidate.path, &sst) == 0,
+                       (sst.st_mode & S_IFMT) == S_IFREG,
+                       let version = Self.inspectImageVersion(at: candidate) {
+                        return (candidate, version)
                     }
                 }
                 let exts = ["png", "webp"]
                 if let files = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
-                    for f in files where exts.contains(f.pathExtension.lowercased()) {
+                    for f in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where exts.contains(f.pathExtension.lowercased()) {
                         let resolved = f.standardizedFileURL.resolvingSymlinksInPath()
                         var sst = stat()
-                        if resolved.path.hasPrefix(folderPrefix), lstat(resolved.path, &sst) == 0, (sst.st_mode & S_IFMT) == S_IFREG {
-                            return resolved
+                        if resolved.path.hasPrefix(folderPrefix),
+                           lstat(resolved.path, &sst) == 0,
+                           (sst.st_mode & S_IFMT) == S_IFREG,
+                           let version = Self.inspectImageVersion(at: resolved) {
+                            return (resolved, version)
                         }
                     }
                 }
                 return nil
             }()
-            guard let sheetURL, let version = Self.inspectImageVersion(at: sheetURL) else { return nil }
+            guard let (sheetURL, version) = sheetMatch else { return nil }
             let folderName = url.lastPathComponent
             let builtInIds: Set<String> = ["whale-chan", "sakura-whale", "starlight-whale", "snow-beluga"]
             let rawId = manifest?.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -199,14 +279,19 @@ final class SpriteCatalog: ObservableObject {
         }
     }
 
-    nonisolated static func inspectImageVersion(at url: URL) -> PetSpriteVersion? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
-            return nil
+    private static func atomicInstallStagedItem(_ stageURL: URL, to destURL: URL) throws {
+        let fm = FileManager.default
+        var dstSt = stat()
+        if lstat(destURL.path, &dstSt) == 0 {
+            if (dstSt.st_mode & S_IFMT) == S_IFLNK {
+                _ = Darwin.unlink(destURL.path)
+                try fm.moveItem(at: stageURL, to: destURL)
+            } else {
+                _ = try fm.replaceItemAt(destURL, withItemAt: stageURL, backupItemName: nil, options: [])
+            }
+        } else {
+            try fm.moveItem(at: stageURL, to: destURL)
         }
-        return PetSpriteVersion.detect(width: w, height: h)
     }
 
     func importCustomPet(from sourceURL: URL) throws -> PetDescriptor {
@@ -231,66 +316,70 @@ final class SpriteCatalog: ObservableObject {
                   !destRootPrefix.hasPrefix(srcPrefix) else {
                 throw NSError(domain: "WhalePet", code: 5, userInfo: [NSLocalizedDescriptionKey: "不允许导入系统根目录或宠物存放目录本身及其上级目录"])
             }
-            guard !Self.containsEscapingSymlink(in: srcCanonical) else {
-                throw NSError(domain: "WhalePet", code: 6, userInfo: [NSLocalizedDescriptionKey: "检测到指向目录外部的符号链接或过大目录，已拒绝导入"])
+            guard !Self.containsUnsafeDirectoryEntry(in: srcCanonical) else {
+                throw NSError(domain: "WhalePet", code: 6, userInfo: [NSLocalizedDescriptionKey: "检测到符号链接、非常规文件或过大目录，已拒绝导入"])
             }
-            guard loadCustomPet(at: srcCanonical) != nil else {
+            guard let srcDesc = loadCustomPet(at: srcCanonical),
+                  SpriteSheetCache.decodeExactCGImage(at: URL(fileURLWithPath: srcDesc.spritesheetFilePath)) != nil else {
                 throw NSError(
                     domain: "WhalePet",
                     code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "精灵图尺寸不符合 V1 (1536×1872) / V2 (1536×2288) / V3 (1536×3536) 规范"]
+                    userInfo: [NSLocalizedDescriptionKey: "精灵图格式或尺寸不符合 PNG/WebP V1 (1536×1872) / V2 (1536×2288) / V3 (1536×3536) 规范"]
                 )
             }
 
             let safeName = Self.sanitizedFolderSlug(srcCanonical.lastPathComponent)
             let destURL = destRootCanonical.appendingPathComponent(safeName, isDirectory: true)
-            let dstCanonical = destURL.standardizedFileURL.resolvingSymlinksInPath()
-            guard dstCanonical.deletingLastPathComponent() == destRootCanonical else {
+            guard destURL.deletingLastPathComponent() == destRootCanonical else {
                 throw NSError(domain: "WhalePet", code: 7, userInfo: [NSLocalizedDescriptionKey: "目标目录名称非法"])
             }
-            if srcCanonical != dstCanonical {
+            if srcCanonical != destURL.standardizedFileURL.resolvingSymlinksInPath() {
                 let stageFolder = destRootCanonical.appendingPathComponent(".import-stage-\(UUID().uuidString.prefix(8))", isDirectory: true)
                 defer { try? fm.removeItem(at: stageFolder) }
                 try fm.copyItem(at: srcCanonical, to: stageFolder)
-                guard loadCustomPet(at: stageFolder) != nil else {
-                    throw NSError(domain: "WhalePet", code: 2, userInfo: [NSLocalizedDescriptionKey: "复制后的图集校验失败"])
+                // Re-verify staged copy after copyItem (closes TOCTOU window)
+                guard !Self.containsUnsafeDirectoryEntry(in: stageFolder),
+                      let stagedDesc = loadCustomPet(at: stageFolder),
+                      SpriteSheetCache.decodeExactCGImage(at: URL(fileURLWithPath: stagedDesc.spritesheetFilePath)) != nil else {
+                    throw NSError(domain: "WhalePet", code: 2, userInfo: [NSLocalizedDescriptionKey: "复制后的图集安全或解码校验失败"])
                 }
-                if fm.fileExists(atPath: destURL.path) {
-                    try fm.removeItem(at: destURL)
-                }
-                try fm.moveItem(at: stageFolder, to: destURL)
+                try Self.atomicInstallStagedItem(stageFolder, to: destURL)
             }
-            SpriteSheetCache.shared.evictFullSheetsNow()
+            SpriteSheetCache.shared.invalidate(pathPrefix: destURL.path)
             reload()
-            guard let desc = loadCustomPet(at: destURL) else {
+            guard let desc = pets.first(where: { !$0.isBuiltIn && $0.folderName == safeName }) ?? loadCustomPet(at: destURL) else {
                 throw NSError(domain: "WhalePet", code: 2, userInfo: [NSLocalizedDescriptionKey: "导入后读取图集失败"])
             }
             return desc
         } else {
-            // Header-only dimension check BEFORE allocating pixels (blocks 30000x30000 decompression bombs!)
-            guard Self.inspectImageVersion(at: srcCanonical) != nil,
-                  SpriteSheetCache.decodeExactCGImage(at: srcCanonical) != nil else {
+            // Single-open regular-file, <=32MB, PNG/WebP UTI, dimension & full decode verification
+            guard let validated = Self.inspectAndDecodeImage(at: srcCanonical, decode: true) else {
                 throw NSError(
                     domain: "WhalePet",
                     code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "精灵图尺寸不符合 V1 (1536×1872) / V2 (1536×2288) / V3 (1536×3536) 规范"]
+                    userInfo: [NSLocalizedDescriptionKey: "精灵图格式或尺寸不符合 PNG/WebP V1 (1536×1872) / V2 (1536×2288) / V3 (1536×3536) 规范"]
                 )
             }
             let rawStem = sourceURL.deletingPathExtension().lastPathComponent
             let slug = Self.sanitizedFolderSlug(rawStem)
-            let ext = sourceURL.pathExtension.lowercased()
-            let safeExt = ["png", "webp"].contains(ext) ? ext : "png"
-            let destURL = destRootCanonical.appendingPathComponent("\(slug).\(safeExt)")
-            let dstCanonical = destURL.standardizedFileURL.resolvingSymlinksInPath()
-            if srcCanonical != dstCanonical {
-                if fm.fileExists(atPath: destURL.path) {
-                    try fm.removeItem(at: destURL)
-                }
-                try fm.copyItem(at: srcCanonical, to: destURL)
+            let safeExt = validated.uti == "org.webmproject.webp" ? "webp" : "png"
+            let destFileName = "\(slug).\(safeExt)"
+            let destURL = destRootCanonical.appendingPathComponent(destFileName)
+            guard destURL.deletingLastPathComponent() == destRootCanonical else {
+                throw NSError(domain: "WhalePet", code: 7, userInfo: [NSLocalizedDescriptionKey: "目标文件名称非法"])
             }
-            SpriteSheetCache.shared.evictFullSheetsNow()
+            if srcCanonical != destURL.standardizedFileURL.resolvingSymlinksInPath() {
+                let stageFile = destRootCanonical.appendingPathComponent(".import-stage-\(UUID().uuidString.prefix(8)).\(safeExt)")
+                defer { try? fm.removeItem(at: stageFile) }
+                try fm.copyItem(at: srcCanonical, to: stageFile)
+                guard Self.inspectAndDecodeImage(at: stageFile, decode: true) != nil else {
+                    throw NSError(domain: "WhalePet", code: 2, userInfo: [NSLocalizedDescriptionKey: "复制后的图集校验失败"])
+                }
+                try Self.atomicInstallStagedItem(stageFile, to: destURL)
+            }
+            SpriteSheetCache.shared.invalidate(pathPrefix: destURL.path)
             reload()
-            guard let desc = loadCustomPet(at: destURL) else {
+            guard let desc = pets.first(where: { !$0.isBuiltIn && $0.folderName == destFileName }) ?? loadCustomPet(at: destURL) else {
                 throw NSError(domain: "WhalePet", code: 2, userInfo: [NSLocalizedDescriptionKey: "导入后读取图集失败"])
             }
             return desc
@@ -324,7 +413,7 @@ final class SpriteCatalog: ObservableObject {
             return
         }
         try? FileManager.default.removeItem(at: canonical)
-        SpriteSheetCache.shared.invalidate(path: pet.spritesheetFilePath)
+        SpriteSheetCache.shared.invalidate(pathPrefix: canonical.path)
         reload()
     }
 }
@@ -338,16 +427,17 @@ final class SpriteSheetCache {
     private var activeSheetImage: CGImage?
     private var cellCache: [String: CGImage] = [:]
     private var previewCellCache: [String: CGImage] = [:]
+    private var previewCacheOrder: [String] = []
+    private var previewCacheLimit: Int = 64
     private var activePetPathForCells: String?
     private var evictTask: Task<Void, Never>?
 
     nonisolated static func decodeExactCGImage(at url: URL) -> CGImage? {
-        guard SpriteCatalog.inspectImageVersion(at: url) != nil,
-              let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-            return nil
-        }
-        return cg
+        SpriteCatalog.inspectAndDecodeImage(at: url, decode: true)?.image
+    }
+
+    func updatePreviewCacheLimit(catalogCount: Int) {
+        previewCacheLimit = max(64, catalogCount * 5)
     }
 
     func sheetImage(at path: String) -> CGImage? {
@@ -366,12 +456,21 @@ final class SpriteSheetCache {
     }
 
     func cellImage(for pet: PetDescriptor, row: Int, col: Int) -> CGImage? {
-        let clampedRow = max(0, min(pet.version.rows - 1, row))
-        let clampedCol = max(0, min(PetSpriteVersion.columns - 1, col))
+        let initialRow = max(0, min(pet.version.rows - 1, row))
+        let initialCol = max(0, min(PetSpriteVersion.columns - 1, col))
+        let initialKey = "\(pet.spritesheetFilePath)#\(initialRow):\(initialCol)"
+        if let cached = cellCache[initialKey] { return cached }
+
+        guard let full = sheetImage(at: pet.spritesheetFilePath) else { return nil }
+        let actualMaxRow = min(pet.version.rows, full.height / PetSpriteVersion.cellHeight) - 1
+        let actualMaxCol = min(PetSpriteVersion.columns, full.width / PetSpriteVersion.cellWidth) - 1
+        guard actualMaxRow >= 0, actualMaxCol >= 0 else { return nil }
+
+        let clampedRow = max(0, min(actualMaxRow, row))
+        let clampedCol = max(0, min(actualMaxCol, col))
         let key = "\(pet.spritesheetFilePath)#\(clampedRow):\(clampedCol)"
         if let cached = cellCache[key] { return cached }
 
-        guard let full = sheetImage(at: pet.spritesheetFilePath) else { return nil }
         let rect = CGRect(
             x: clampedCol * PetSpriteVersion.cellWidth,
             y: clampedRow * PetSpriteVersion.cellHeight,
@@ -379,8 +478,8 @@ final class SpriteSheetCache {
             height: PetSpriteVersion.cellHeight
         )
         guard let cropped = full.cropping(to: rect) else { return nil }
-        // Never cache uncopied sub-image (would pin the entire 21MB full sheet in RAM!)
-        guard let standalone = Self.makeStandaloneCopy(of: cropped) else { return cropped }
+        // Never return or cache uncopied sub-image (would pin the entire 21MB full sheet in RAM!)
+        guard let standalone = Self.makeStandaloneCopy(of: cropped) else { return nil }
         let activePrefix = "\(pet.spritesheetFilePath)#"
         if activePetPathForCells != pet.spritesheetFilePath {
             cellCache = cellCache.filter { $0.key.hasPrefix(activePrefix) }
@@ -391,8 +490,8 @@ final class SpriteSheetCache {
         cellCache[key] = standalone
 
         // Batch-slice sibling cells in this row while the 21MB sheet is already decoded in memory!
-        let siblingCols = (clampedRow == 9 || clampedRow == 10) ? PetSpriteVersion.columns : 6
-        for sibCol in 0..<siblingCols where sibCol != clampedCol {
+        let maxSibCols = min(actualMaxCol + 1, (clampedRow == 9 || clampedRow == 10) ? PetSpriteVersion.columns : 6)
+        for sibCol in 0..<maxSibCols where sibCol != clampedCol {
             let sibKey = "\(pet.spritesheetFilePath)#\(clampedRow):\(sibCol)"
             if cellCache[sibKey] == nil {
                 let sibRect = CGRect(
@@ -410,17 +509,39 @@ final class SpriteSheetCache {
         return standalone
     }
 
+    private func storePreviewCell(_ image: CGImage, forKey key: String) {
+        if previewCellCache[key] == nil {
+            previewCacheOrder.append(key)
+        }
+        previewCellCache[key] = image
+        while previewCellCache.count > previewCacheLimit, !previewCacheOrder.isEmpty {
+            let oldest = previewCacheOrder.removeFirst()
+            if oldest != key {
+                previewCellCache.removeValue(forKey: oldest)
+            }
+        }
+    }
+
     /// Separate small gallery preview cache so SettingsView never evicts the active desktop pet's cells!
     func previewCellImage(for pet: PetDescriptor, row: Int, col: Int) -> CGImage? {
-        let clampedRow = max(0, min(pet.version.rows - 1, row))
-        let clampedCol = max(0, min(PetSpriteVersion.columns - 1, col))
-        let key = "\(pet.spritesheetFilePath)#\(clampedRow):\(clampedCol)"
-        if let cached = previewCellCache[key] { return cached }
-        if let activeCached = cellCache[key] {
-            previewCellCache[key] = activeCached
+        let initialRow = max(0, min(pet.version.rows - 1, row))
+        let initialCol = max(0, min(PetSpriteVersion.columns - 1, col))
+        let initialKey = "\(pet.spritesheetFilePath)#\(initialRow):\(initialCol)"
+        if let cached = previewCellCache[initialKey] { return cached }
+        if let activeCached = cellCache[initialKey] {
+            storePreviewCell(activeCached, forKey: initialKey)
             return activeCached
         }
         guard let full = sheetImage(at: pet.spritesheetFilePath) else { return nil }
+        let actualMaxRow = min(pet.version.rows, full.height / PetSpriteVersion.cellHeight) - 1
+        let actualMaxCol = min(PetSpriteVersion.columns, full.width / PetSpriteVersion.cellWidth) - 1
+        guard actualMaxRow >= 0, actualMaxCol >= 0 else { return nil }
+
+        let clampedRow = max(0, min(actualMaxRow, row))
+        let clampedCol = max(0, min(actualMaxCol, col))
+        let key = "\(pet.spritesheetFilePath)#\(clampedRow):\(clampedCol)"
+        if let cached = previewCellCache[key] { return cached }
+
         let rect = CGRect(
             x: clampedCol * PetSpriteVersion.cellWidth,
             y: clampedRow * PetSpriteVersion.cellHeight,
@@ -429,15 +550,13 @@ final class SpriteSheetCache {
         )
         guard let cropped = full.cropping(to: rect),
               let standalone = Self.makeStandaloneCopy(of: cropped) else { return nil }
-        if previewCellCache.count > 40 {
-            previewCellCache.removeAll(keepingCapacity: true)
-        }
-        previewCellCache[key] = standalone
+        storePreviewCell(standalone, forKey: key)
         return standalone
     }
 
     func clearPreviewCache() {
         previewCellCache.removeAll(keepingCapacity: false)
+        previewCacheOrder.removeAll(keepingCapacity: false)
         evictFullSheetsNow()
     }
 
@@ -449,12 +568,20 @@ final class SpriteSheetCache {
     }
 
     func invalidate(path: String) {
-        if activeSheetPath == path {
-            activeSheetPath = nil
-            activeSheetImage = nil
+        invalidate(pathPrefix: path)
+    }
+
+    func invalidate(pathPrefix: String) {
+        let dirPrefix = pathPrefix.hasSuffix("/") ? pathPrefix : pathPrefix + "/"
+        if let active = activeSheetPath, active == pathPrefix || active.hasPrefix(dirPrefix) {
+            evictFullSheetsNow()
         }
-        cellCache = cellCache.filter { !$0.key.hasPrefix(path + "#") }
-        previewCellCache = previewCellCache.filter { !$0.key.hasPrefix(path + "#") }
+        if let activeCells = activePetPathForCells, activeCells == pathPrefix || activeCells.hasPrefix(dirPrefix) {
+            activePetPathForCells = nil
+        }
+        cellCache = cellCache.filter { !$0.key.hasPrefix(pathPrefix + "#") && !$0.key.hasPrefix(dirPrefix) }
+        previewCellCache = previewCellCache.filter { !$0.key.hasPrefix(pathPrefix + "#") && !$0.key.hasPrefix(dirPrefix) }
+        previewCacheOrder.removeAll { $0.hasPrefix(pathPrefix + "#") || $0.hasPrefix(dirPrefix) }
     }
 
     private func scheduleFullSheetEviction() {

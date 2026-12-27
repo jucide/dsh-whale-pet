@@ -3,14 +3,16 @@
 Sync built-in V3 Moe Whale-Girl spritesheets into desktop/ui/sprites/ and
 generate crisp pixel-art Tauri v2 PNG/ICO icons from whale-chan idle frame (0, 0).
 
-Zero external Python packages required (stdlib only: pathlib, shutil, struct, zlib).
+Zero external Python packages required (stdlib only: os, pathlib, struct, sys, tempfile, zlib).
+Supports `--check` to verify existing synced assets match generated output without writing.
 """
 
 from __future__ import annotations
 
-import shutil
+import os
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -27,38 +29,105 @@ CELL_W = 192
 CELL_H = 208
 
 
+def atomic_write_bytes(dst: Path, payload: bytes) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+        os.replace(tmp_path, dst)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def locate_source_sprites_dir() -> Path:
-    candidates = [
-        ROOT / "native" / "dist" / "WhalePet.app" / "Contents" / "Resources" / "Sprites",
-        ROOT / "native" / "Resources" / "Sprites",
-    ]
-    for candidate in candidates:
-        if all((candidate / name).is_file() for name in SPRITE_NAMES):
-            return candidate
+    dist_dir = ROOT / "native" / "dist" / "WhalePet.app" / "Contents" / "Resources" / "Sprites"
+    res_dir = ROOT / "native" / "Resources" / "Sprites"
+    dist_ok = all((dist_dir / name).is_file() for name in SPRITE_NAMES)
+    res_ok = all((res_dir / name).is_file() for name in SPRITE_NAMES)
+
+    if dist_ok and res_ok:
+        for name in SPRITE_NAMES:
+            if (dist_dir / name).read_bytes() != (res_dir / name).read_bytes():
+                raise ValueError(
+                    f"Sprite drift detected between {dist_dir / name} and {res_dir / name}; "
+                    f"re-run native/build_native.sh"
+                )
+        return dist_dir
+    if dist_ok:
+        return dist_dir
+    if res_ok:
+        return res_dir
     raise FileNotFoundError(
         "Could not locate all 4 built-in V3 spritesheets in native/dist/WhalePet.app or native/Resources/Sprites"
     )
 
 
-def verify_png_v3_rgba(path: Path) -> tuple[int, int]:
+def verify_png_v3_rgba(path: Path) -> bytes:
     data = path.read_bytes()
     if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError(f"Invalid PNG signature: {path}")
-    if data[12:16] != b"IHDR":
-        raise ValueError(f"Missing IHDR chunk: {path}")
-    w, h, bit_depth, color_type = struct.unpack(">IIBB", data[16:26])
-    if (w, h) != (EXPECTED_W, EXPECTED_H) or bit_depth != 8 or color_type != 6:
-        raise ValueError(
-            f"Unexpected PNG spec for {path.name}: {w}x{h} bd={bit_depth} ct={color_type}"
-        )
-    return w, h
+
+    pos = 8
+    seen_ihdr = False
+    seen_iend = False
+    idat_bytes = 0
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        tag = data[pos + 4 : pos + 8]
+        body_start = pos + 8
+        body_end = body_start + length
+        crc_end = body_end + 4
+        if crc_end > len(data):
+            raise ValueError(f"Truncated PNG chunk {tag!r} in {path}")
+        body = data[body_start:body_end]
+        expected_crc = struct.unpack(">I", data[body_end:crc_end])[0]
+        actual_crc = zlib.crc32(tag + body) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            raise ValueError(f"CRC mismatch in chunk {tag!r} of {path}")
+
+        if not seen_ihdr:
+            if tag != b"IHDR" or length != 13:
+                raise ValueError(f"First PNG chunk must be 13-byte IHDR: {path}")
+            w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", body)
+            if (w, h, bit_depth, color_type, comp, filt, interlace) != (
+                EXPECTED_W,
+                EXPECTED_H,
+                8,
+                6,
+                0,
+                0,
+                0,
+            ):
+                raise ValueError(
+                    f"Unexpected PNG spec for {path.name}: {w}x{h} bd={bit_depth} ct={color_type}"
+                )
+            seen_ihdr = True
+        elif tag == b"IDAT":
+            idat_bytes += length
+        elif tag == b"IEND":
+            if length != 0:
+                raise ValueError(f"Non-empty IEND chunk in {path}")
+            seen_iend = True
+            pos = crc_end
+            break
+        pos = crc_end
+
+    if not seen_ihdr or not seen_iend or idat_bytes == 0:
+        raise ValueError(f"Incomplete PNG structure in {path}")
+    return data
 
 
-def decode_png_rgba(path: Path) -> tuple[int, int, bytes]:
+def decode_png_rgba(data: bytes, label: str) -> tuple[int, int, bytes]:
     """Minimal stdlib PNG decoder supporting 8-bit RGBA (color_type=6, filters 0-4)."""
-    data = path.read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError(f"Not a PNG: {path}")
+        raise ValueError(f"Not a PNG: {label}")
     pos = 8
     width = height = 0
     idat = bytearray()
@@ -72,7 +141,7 @@ def decode_png_rgba(path: Path) -> tuple[int, int, bytes]:
                 ">IIBBBBB", body[:13]
             )
             if (bit_depth, color_type, comp, filt, interlace) != (8, 6, 0, 0, 0):
-                raise ValueError(f"Unsupported PNG format in {path.name}")
+                raise ValueError(f"Unsupported PNG format in {label}")
         elif tag == b"IDAT":
             idat.extend(body)
         elif tag == b"IEND":
@@ -146,7 +215,6 @@ def encode_png_rgba(width: int, height: int, rgba: bytes) -> bytes:
 
 def render_centered_square_icon(sheet_w: int, sheet_rgba: bytes, out_size: int) -> bytes:
     """Nearest-neighbor scale cell (0, 0) (192x208) centered into out_size x out_size."""
-    # Place 192x208 centered inside a 224x224 virtual square for crisp pixel framing
     canvas = 224
     pad_x = (canvas - CELL_W) // 2  # 16
     pad_y = (canvas - CELL_H) // 2  # 8
@@ -190,32 +258,52 @@ def build_ico(png_entries: list[tuple[int, bytes]]) -> bytes:
 
 
 def main() -> int:
+    check_only = "--check" in sys.argv[1:]
     src_dir = locate_source_sprites_dir()
     dst_sprites = ROOT / "desktop" / "ui" / "sprites"
     dst_icons = ROOT / "desktop" / "src-tauri" / "icons"
-    dst_sprites.mkdir(parents=True, exist_ok=True)
-    dst_icons.mkdir(parents=True, exist_ok=True)
 
+    sprite_bytes: dict[str, bytes] = {}
     for name in SPRITE_NAMES:
-        src = src_dir / name
-        verify_png_v3_rgba(src)
-        shutil.copy2(src, dst_sprites / name)
+        sprite_bytes[name] = verify_png_v3_rgba(src_dir / name)
 
-    whale_path = dst_sprites / "whale-chan-spritesheet-v3.png"
-    sheet_w, _, sheet_rgba = decode_png_rgba(whale_path)
+    whale_bytes = sprite_bytes["whale-chan-spritesheet-v3.png"]
+    sheet_w, _, sheet_rgba = decode_png_rgba(whale_bytes, "whale-chan-spritesheet-v3.png")
 
     png_32 = render_centered_square_icon(sheet_w, sheet_rgba, 32)
     png_48 = render_centered_square_icon(sheet_w, sheet_rgba, 48)
     png_128 = render_centered_square_icon(sheet_w, sheet_rgba, 128)
     png_256 = render_centered_square_icon(sheet_w, sheet_rgba, 256)
+    ico_bytes = build_ico([(32, png_32), (48, png_48), (128, png_128), (256, png_256)])
 
-    (dst_icons / "32x32.png").write_bytes(png_32)
-    (dst_icons / "128x128.png").write_bytes(png_128)
-    (dst_icons / "128x128@2x.png").write_bytes(png_256)
-    (dst_icons / "icon.png").write_bytes(png_256)
-    (dst_icons / "icon.ico").write_bytes(
-        build_ico([(32, png_32), (48, png_48), (128, png_128), (256, png_256)])
-    )
+    outputs: list[tuple[Path, bytes]] = [
+        (dst_sprites / name, payload) for name, payload in sprite_bytes.items()
+    ] + [
+        (dst_icons / "32x32.png", png_32),
+        (dst_icons / "128x128.png", png_128),
+        (dst_icons / "128x128@2x.png", png_256),
+        (dst_icons / "icon.png", png_256),
+        (dst_icons / "icon.ico", ico_bytes),
+    ]
+
+    if check_only:
+        drifted: list[str] = []
+        for dst, expected in outputs:
+            if not dst.is_file() or dst.read_bytes() != expected:
+                drifted.append(str(dst.relative_to(ROOT)))
+        if drifted:
+            print(
+                f"[sync_desktop_assets] Asset drift detected: {', '.join(drifted)}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"[sync_desktop_assets] Verified {len(outputs)} synced sprites/icons are up to date.")
+        return 0
+
+    for dst, payload in outputs:
+        if dst.is_file() and dst.read_bytes() == payload:
+            continue
+        atomic_write_bytes(dst, payload)
 
     print(
         f"[sync_desktop_assets] Synced {len(SPRITE_NAMES)} V3 sprites -> {dst_sprites.relative_to(ROOT)} "

@@ -39,7 +39,6 @@ const el = {
   bridgeStatus: document.getElementById('bridge-status'),
   clientStatus: document.getElementById('client-status'),
   openDshBtn: document.getElementById('open-dsh-btn'),
-  waylandNote: document.getElementById('wayland-note'),
 };
 
 const state = {
@@ -51,7 +50,13 @@ const state = {
   bridgePort: 47829,
   saveTimer: null,
   dirtyFields: new Set(),
-  saveGeneration: 0,
+  isSaving: false,
+  pendingSave: false,
+  pendingPersist: false,
+  unpersistedChanges: false,
+  lastErrorWasSave: false,
+  isImporting: false,
+  deletingPetIds: new Set(),
   prevSelectedPetId: DEFAULT_SETTINGS.selectedPetId,
   prevPureMiniMode: DEFAULT_SETTINGS.pureMiniMode,
   prevPetsKey: '',
@@ -89,42 +94,91 @@ function clearHoverTimers() {
 }
 
 function showImportStatus(okMsg = null, errMsg = null) {
+  state.lastErrorWasSave = false;
   el.importMessage.classList.toggle('hidden', !okMsg);
   el.importMessage.textContent = okMsg || '';
   el.importError.classList.toggle('hidden', !errMsg);
   el.importError.textContent = errMsg || '';
 }
 
-function saveSettings(immediate = false, changedKeys = []) {
+async function flushSaveQueue() {
+  if (state.isSaving || !state.pendingSave) return;
+  state.isSaving = true;
+  try {
+    while (state.pendingSave) {
+      state.pendingSave = false;
+      const persist = state.pendingPersist;
+      state.pendingPersist = false;
+      const payload = normalizeSettings(state.settings);
+      const args = { settings: payload, persist: Boolean(persist) };
+      const keysSnapshot = [...state.dirtyFields];
+
+      try {
+        const saved = await invoke('save_settings', args);
+        if (state.lastErrorWasSave) {
+          showImportStatus(null, null);
+        }
+        if (persist) {
+          state.unpersistedChanges = false;
+        }
+        if (!state.pendingSave && state.saveTimer === null) {
+          for (const key of keysSnapshot) {
+            state.dirtyFields.delete(key);
+          }
+          if (saved && typeof saved === 'object') {
+            state.settings = normalizeSettings(saved);
+          }
+        }
+      } catch (err) {
+        const msg = (err && err.message) || String(err || '未知错误');
+        showImportStatus(null, `保存设置失败：${msg}`);
+        state.lastErrorWasSave = true;
+        state.pendingSave = false;
+        state.pendingPersist = false;
+        state.unpersistedChanges = false;
+        state.dirtyFields.clear();
+        const fresh = await invoke('get_bootstrap_state').catch(() => null);
+        if (fresh && fresh.settings) {
+          state.settings = normalizeSettings(fresh.settings);
+          renderHeader();
+          renderPetGallery();
+          renderControls(false);
+        }
+        break;
+      }
+    }
+  } finally {
+    state.isSaving = false;
+    if (state.pendingSave) {
+      void flushSaveQueue();
+    }
+  }
+}
+
+function saveSettings(immediate = false, changedKeys = [], persist = true) {
+  for (const key of changedKeys) {
+    state.dirtyFields.add(key);
+  }
+  if (persist) {
+    state.pendingPersist = true;
+  } else {
+    state.unpersistedChanges = true;
+  }
+
   if (state.saveTimer !== null) {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
   }
-  for (const key of changedKeys) {
-    state.dirtyFields.add(key);
-  }
-  state.saveGeneration += 1;
-  const commit = () => {
-    const payload = normalizeSettings(state.settings);
-    const gen = state.saveGeneration;
-    const keysToClear = [...state.dirtyFields];
-    invoke('save_settings', { settings: payload })
-      .catch(() => {})
-      .finally(() => {
-        if (state.saveGeneration === gen) {
-          for (const key of keysToClear) {
-            state.dirtyFields.delete(key);
-          }
-        }
-      });
-  };
+
   if (immediate) {
-    commit();
+    state.pendingSave = true;
+    void flushSaveQueue();
   } else {
     state.saveTimer = setTimeout(() => {
       state.saveTimer = null;
-      commit();
-    }, 120);
+      state.pendingSave = true;
+      void flushSaveQueue();
+    }, 60);
   }
 }
 
@@ -150,6 +204,14 @@ function renderHeader() {
   drawPreview(el.headerCanvas, currentPet(), 3, 1);
 }
 
+function appendSvgShape(svg, tag, attrs) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, v);
+  }
+  svg.appendChild(node);
+}
+
 function makeCapsuleSvg() {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('width', '34');
@@ -158,8 +220,8 @@ function makeCapsuleSvg() {
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
   svg.setAttribute('stroke-width', '2');
-  svg.innerHTML =
-    '<rect x="2" y="3" width="36" height="18" rx="9" /><line x1="20" y1="6" x2="20" y2="18" />';
+  appendSvgShape(svg, 'rect', { x: '2', y: '3', width: '36', height: '18', rx: '9' });
+  appendSvgShape(svg, 'line', { x1: '20', y1: '6', x2: '20', y2: '18' });
   return svg;
 }
 
@@ -173,13 +235,15 @@ function makeTrashSvg() {
   svg.setAttribute('stroke-width', '2.1');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
-  svg.innerHTML =
-    '<polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6M14 11v6" />';
+  appendSvgShape(svg, 'polyline', { points: '3 6 5 6 21 6' });
+  appendSvgShape(svg, 'path', { d: 'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6' });
+  appendSvgShape(svg, 'path', { d: 'M10 11v6M14 11v6' });
   return svg;
 }
 
 function renderPetGallery() {
-  state.prevSelectedPetId = state.settings.selectedPetId;
+  const activePetId = currentPet().id;
+  state.prevSelectedPetId = activePetId;
   state.prevPureMiniMode = state.settings.pureMiniMode;
   state.prevPetsKey = petsKey(state.pets);
   clearHoverTimers();
@@ -192,9 +256,10 @@ function renderPetGallery() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'pet-card';
-    if (!state.settings.pureMiniMode && state.settings.selectedPetId === pet.id) {
-      btn.classList.add('selected');
-    }
+    btn.title = pet.displayName;
+    const isSelected = !state.settings.pureMiniMode && activePetId === pet.id;
+    btn.classList.toggle('selected', isSelected);
+    btn.setAttribute('aria-pressed', String(isSelected));
 
     const canvas = document.createElement('canvas');
     canvas.className = 'pet-card-canvas';
@@ -214,7 +279,7 @@ function renderPetGallery() {
     btn.addEventListener('click', () => {
       state.settings.pureMiniMode = false;
       state.settings.selectedPetId = pet.id;
-      saveSettings(true, ['pureMiniMode', 'selectedPetId']);
+      saveSettings(true, ['pureMiniMode', 'selectedPetId'], true);
       renderHeader();
       renderPetGallery();
       invoke('trigger_transient_animation', { state: 'waving', durationMs: 1400 }).catch(() => {});
@@ -249,26 +314,38 @@ function renderPetGallery() {
       delBtn.className = 'pet-delete-btn';
       delBtn.title = '删除此自定义宠物';
       delBtn.setAttribute('aria-label', '删除此自定义宠物');
+      delBtn.disabled = state.deletingPetIds.has(pet.id);
       delBtn.append(makeTrashSvg());
       delBtn.addEventListener('click', async (ev) => {
         ev.stopPropagation();
+        if (state.deletingPetIds.has(pet.id)) return;
+        state.deletingPetIds.add(pet.id);
+        delBtn.disabled = true;
+        showImportStatus(null, null);
         try {
           const updated = await invoke('delete_custom_pet', { petId: pet.id });
           spriteCache.invalidatePet(pet.id);
-          if (Array.isArray(updated)) {
+          if (Array.isArray(updated) && updated.length > 0) {
+            reconcilePetCache(state.pets, updated);
             state.pets = updated;
           } else {
             const refreshed = await invoke('get_pets');
-            if (Array.isArray(refreshed)) state.pets = refreshed;
+            if (Array.isArray(refreshed) && refreshed.length > 0) {
+              reconcilePetCache(state.pets, refreshed);
+              state.pets = refreshed;
+            }
           }
           if (state.settings.selectedPetId === pet.id) {
+            // Backend already persists fallback to 'whale-chan' and emits settings-updated.
             state.settings.selectedPetId = 'whale-chan';
-            saveSettings(true, ['selectedPetId']);
           }
           renderHeader();
           renderPetGallery();
         } catch (err) {
-          showImportStatus(null, String(err || '删除失败'));
+          showImportStatus(null, String((err && err.message) || err || '删除失败'));
+        } finally {
+          state.deletingPetIds.delete(pet.id);
+          delBtn.disabled = false;
         }
       });
       wrap.append(delBtn);
@@ -283,7 +360,10 @@ function renderPetGallery() {
   const miniBtn = document.createElement('button');
   miniBtn.type = 'button';
   miniBtn.className = 'pet-card';
-  if (state.settings.pureMiniMode) miniBtn.classList.add('selected');
+  miniBtn.title = '纯迷你模式';
+  const isMiniSelected = Boolean(state.settings.pureMiniMode);
+  miniBtn.classList.toggle('selected', isMiniSelected);
+  miniBtn.setAttribute('aria-pressed', String(isMiniSelected));
   const iconBox = document.createElement('div');
   iconBox.className = 'pet-card-icon';
   iconBox.append(makeCapsuleSvg());
@@ -297,7 +377,7 @@ function renderPetGallery() {
   miniBtn.addEventListener('click', () => {
     state.settings.pureMiniMode = true;
     state.settings.stashedEdge = null;
-    saveSettings(true, ['pureMiniMode', 'stashedEdge']);
+    saveSettings(true, ['pureMiniMode', 'stashedEdge'], true);
     renderPetGallery();
   });
   miniWrap.append(miniBtn);
@@ -325,7 +405,9 @@ function renderControls(preserveActiveSliders = false) {
     if (mode === 'on-demand') {
       btn.textContent = `按需唤出 (${state.shortcutLabel})`;
     }
-    btn.classList.toggle('active', mode === state.settings.visibilityMode);
+    const active = mode === state.settings.visibilityMode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', String(active));
   }
 
   el.toggleGaze.checked = state.settings.gazeTrackingEnabled;
@@ -353,30 +435,51 @@ function renderBridgeStatus() {
     el.clientStatus.textContent = '免授权原生会话跳转：待前端页面就绪后自动直连（无需系统权限）';
     el.clientStatus.className = 'bridge-status muted';
   }
-
-  el.waylandNote.classList.toggle('hidden', !state.capabilities.isWayland);
 }
 
 async function handleImport(pickDirectory) {
+  if (state.isImporting) return;
+  state.isImporting = true;
+  el.importFileBtn.disabled = true;
+  el.importDirBtn.disabled = true;
   showImportStatus(null, null);
   try {
     const imported = await invoke('import_custom_pet_dialog', { pickDirectory });
     if (!imported) return;
     spriteCache.invalidatePet(imported.id);
     const pets = await invoke('get_pets');
-    if (Array.isArray(pets)) {
+    let canonical = imported;
+    if (Array.isArray(pets) && pets.length > 0) {
       reconcilePetCache(state.pets, pets);
       state.pets = pets;
+      canonical =
+        pets.find((p) => !p.isBuiltIn && imported.folderName && p.folderName === imported.folderName) ||
+        pets.find(
+          (p) =>
+            !p.isBuiltIn &&
+            imported.spritesheetFilePath &&
+            p.spritesheetFilePath === imported.spritesheetFilePath,
+        ) ||
+        pets.find((p) => p.id === imported.id) ||
+        imported;
     }
+    spriteCache.invalidatePet(canonical.id);
     state.settings.pureMiniMode = false;
-    state.settings.selectedPetId = imported.id;
-    saveSettings(true, ['pureMiniMode', 'selectedPetId']);
+    state.settings.selectedPetId = canonical.id;
+    saveSettings(true, ['pureMiniMode', 'selectedPetId'], true);
     renderHeader();
     renderPetGallery();
     invoke('trigger_transient_animation', { state: 'waving', durationMs: 1600 }).catch(() => {});
-    showImportStatus(`成功导入「${imported.displayName}」(V${imported.spriteVersionNumber}) 并已切换！`, null);
+    showImportStatus(
+      `成功导入「${canonical.displayName}」(V${canonical.spriteVersionNumber}) 并已切换！`,
+      null,
+    );
   } catch (err) {
-    showImportStatus(null, String(err || '导入失败'));
+    showImportStatus(null, String((err && err.message) || err || '导入失败'));
+  } finally {
+    state.isImporting = false;
+    el.importFileBtn.disabled = false;
+    el.importDirBtn.disabled = false;
   }
 }
 
@@ -390,26 +493,30 @@ function bindEvents() {
   el.sliderWidth.addEventListener('input', () => {
     state.settings.mascotWidthPx = Number(el.sliderWidth.value);
     el.valueWidth.textContent = `${Math.round(state.settings.mascotWidthPx)} px`;
-    saveSettings(false, ['mascotWidthPx']);
+    saveSettings(false, ['mascotWidthPx'], false);
   });
   el.sliderWidth.addEventListener('change', () => {
-    if (state.saveTimer !== null) saveSettings(true);
+    state.settings.mascotWidthPx = Number(el.sliderWidth.value);
+    el.valueWidth.textContent = `${Math.round(state.settings.mascotWidthPx)} px`;
+    saveSettings(true, ['mascotWidthPx'], true);
   });
 
   el.sliderOpacity.addEventListener('input', () => {
     state.settings.glassTintOpacity = Number(el.sliderOpacity.value);
     el.valueOpacity.textContent = `${Math.round(state.settings.glassTintOpacity * 100)}%`;
-    saveSettings(false, ['glassTintOpacity']);
+    saveSettings(false, ['glassTintOpacity'], false);
   });
   el.sliderOpacity.addEventListener('change', () => {
-    if (state.saveTimer !== null) saveSettings(true);
+    state.settings.glassTintOpacity = Number(el.sliderOpacity.value);
+    el.valueOpacity.textContent = `${Math.round(state.settings.glassTintOpacity * 100)}%`;
+    saveSettings(true, ['glassTintOpacity'], true);
   });
 
   for (const btn of el.visibilitySegmented.querySelectorAll('.seg-btn')) {
     btn.addEventListener('click', () => {
       state.settings.visibilityMode = btn.dataset.mode;
       renderControls();
-      saveSettings(true, ['visibilityMode']);
+      saveSettings(true, ['visibilityMode'], true);
     });
   }
 
@@ -425,7 +532,7 @@ function bindEvents() {
   for (const [input, key] of toggleBindings) {
     input.addEventListener('change', () => {
       state.settings[key] = input.checked;
-      saveSettings(true, [key]);
+      saveSettings(true, [key], true);
     });
   }
 
@@ -466,7 +573,9 @@ function bindEvents() {
   }
 
   window.addEventListener('beforeunload', () => {
-    if (state.saveTimer !== null) saveSettings(true);
+    if (state.saveTimer !== null || state.unpersistedChanges || state.pendingSave) {
+      saveSettings(true, [], true);
+    }
     clearHoverTimers();
     spriteCache.clearPreviewCache();
   });
@@ -475,14 +584,15 @@ function bindEvents() {
 async function bindTauriEvents() {
   await listen('whale://settings-updated', (event) => {
     const incoming = normalizeSettings(event.payload);
-    if (state.saveTimer !== null || state.dirtyFields.size > 0) {
+    if (state.saveTimer !== null || state.isSaving || state.pendingSave || state.dirtyFields.size > 0) {
       for (const key of state.dirtyFields) {
         incoming[key] = state.settings[key];
       }
     }
     state.settings = incoming;
+    const activePetId = currentPet().id;
     const selectionChanged =
-      state.prevSelectedPetId !== state.settings.selectedPetId ||
+      state.prevSelectedPetId !== activePetId ||
       state.prevPureMiniMode !== state.settings.pureMiniMode;
     if (selectionChanged) {
       renderHeader();
@@ -515,9 +625,6 @@ async function bindTauriEvents() {
 }
 
 async function bootstrap() {
-  bindEvents();
-  await bindTauriEvents();
-
   const data = await invoke('get_bootstrap_state').catch(() => null);
   if (data) {
     if (data.settings) state.settings = normalizeSettings(data.settings);
@@ -537,6 +644,9 @@ async function bootstrap() {
   renderPetGallery();
   renderControls();
   renderBridgeStatus();
+
+  bindEvents();
+  await bindTauriEvents();
 }
 
 bootstrap();

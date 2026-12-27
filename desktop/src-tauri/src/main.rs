@@ -12,35 +12,35 @@ fn parse_args() -> RuntimeConfig {
         bridge_token,
     };
 
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--bridge-port" if i + 1 < args.len() => {
-                if let Ok(port) = args[i + 1].parse::<u16>() {
-                    if port > 0 {
-                        cfg.bridge_port = port;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--bridge-port") => {
+                if let Some(val) = args.next() {
+                    if let Some(port) = val.to_str().and_then(|s| s.parse::<u16>().ok()) {
+                        if port > 0 {
+                            cfg.bridge_port = port;
+                        }
                     }
                 }
-                i += 2;
             }
-            "--push-port" if i + 1 < args.len() => {
-                if let Ok(port) = args[i + 1].parse::<u16>() {
-                    if port > 0 {
-                        cfg.push_port = port;
+            Some("--push-port") => {
+                if let Some(val) = args.next() {
+                    if let Some(port) = val.to_str().and_then(|s| s.parse::<u16>().ok()) {
+                        if port > 0 {
+                            cfg.push_port = port;
+                        }
                     }
                 }
-                i += 2;
             }
-            "--parent-pid" if i + 1 < args.len() => {
-                if let Ok(pid) = args[i + 1].parse::<u32>() {
-                    cfg.parent_pid = pid;
+            Some("--parent-pid") => {
+                if let Some(val) = args.next() {
+                    if let Some(pid) = val.to_str().and_then(|s| s.parse::<u32>().ok()) {
+                        cfg.parent_pid = pid;
+                    }
                 }
-                i += 2;
             }
-            _ => {
-                i += 1;
-            }
+            _ => {}
         }
     }
 

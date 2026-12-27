@@ -51,10 +51,10 @@
 ### 方式 2：通过 GitHub Releases 离线安装（适合无代理 / 离线环境）
 
 1. 前往本仓库右侧 [Releases](https://github.com/jucide/dsh-whale-pet/releases) 下载对应版本的 `Source code (tar.gz)`（或 `zip`）并解压到任意本地目录。
-2. **仅 Windows 离线环境需额外步骤**：从同一 Release 页面下载对应二进制资产 **以及** `SHA256SUMS.txt`（或对应的 `<assetName>.sha256` 文件）：
+2. **仅 Windows 离线环境需额外步骤**：从同一 Release 页面下载对应二进制资产（若当前版本的哈希尚未内置于 `lib/release-checksums.json`，还需一并下载 `SHA256SUMS.txt` 或 `<assetName>.sha256`）：
    - Windows x64：`whale-pet-win32-x64.exe`
    - Windows ARM64：`whale-pet-win32-arm64.exe`（若无则下载 `whale-pet-win32-x64.exe`）
-   将 **二进制文件与 `SHA256SUMS.txt`（或 `<assetName>.sha256`）一并放入** 离线缓存目录 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.0\`（如已设置 `DSH_WHALE_PET_CACHE_DIR` 则为该目录下的 `v1.1.0\`）。启动时插件会核对 SHA-256 并直接复用本地缓存，无需联网。
+   将 **二进制文件**（以及可选的 `SHA256SUMS.txt` / `<assetName>.sha256`）放入离线缓存目录 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.0\`（如已设置 `DSH_WHALE_PET_CACHE_DIR` 则为该目录下的 `v1.1.0\`）。启动时插件会核对 SHA-256 并直接复用本地缓存，无需联网。
 3. 打开 **DeepSeek Harness** → **插件** → **添加插件** → 填入解压后的本地目录绝对路径 → 点击 **安装**。
 
 ### 更新插件
@@ -131,10 +131,11 @@ cargo build --release --manifest-path desktop/src-tauri/Cargo.toml
 
 #### 自动化测试与静态一致性校验
 ```bash
-# 运行全部本地校验（桌面核心逻辑 + 下载器安全 + Cordis 插件 + Tauri 跨文件静态校验）
+# 运行全部本地校验（pretest 会自动执行 sync:desktop 同步精灵图与图标，随后运行桌面核心逻辑 + 下载器安全 + Cordis 插件 + Tauri 跨文件静态校验）
 npm test
 
-# 或分别执行：
+# 或分别执行（首次拉取仓库后先同步桌面资源）：
+npm run sync:desktop
 node scripts/test_desktop_core.mjs
 node scripts/test_downloader.mjs
 node scripts/test_suite.mjs

@@ -8,6 +8,11 @@ const SHEET_EVICT_DELAY_MS = 2500;
 
 const BUILT_IN_FILES = new Map(BUILT_IN_PETS.map((p) => [p.id, p.spritesheetFileName]));
 
+function sanitizeIndex(value, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(max, Math.trunc(value)));
+}
+
 function makeCanvas(width, height) {
   if (typeof OffscreenCanvas !== 'undefined') {
     return new OffscreenCanvas(width, height);
@@ -23,7 +28,7 @@ function normalizeBinaryToBlob(raw) {
     return new Blob([raw]);
   }
   if (ArrayBuffer.isView(raw)) {
-    return new Blob([raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)]);
+    return new Blob([new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)]);
   }
   if (Array.isArray(raw)) {
     return new Blob([new Uint8Array(raw)]);
@@ -109,6 +114,7 @@ export class SpriteSheetCache {
     this.evictTimer = null;
     this.inFlight = new Map();
     this.petEpoch = new Map();
+    this._lastCanvasState = new WeakMap();
   }
 
   setInvoke(invokeFn) {
@@ -223,7 +229,8 @@ export class SpriteSheetCache {
     throw new Error(`Unable to load sprite sheet for pet: ${pet.id}`);
   }
 
-  async _withSheet(pet, fn) {
+  async _withSheet(pet, fn, { onlyIfActiveCell = false } = {}) {
+    const startEpoch = this.petEpoch.get(pet.id) || 0;
     if (
       this.activeEntry &&
       this.activeEntry.petId === pet.id &&
@@ -234,49 +241,56 @@ export class SpriteSheetCache {
       entry.refs += 1;
       try {
         this._scheduleSheetEviction();
-        return fn(entry.drawable);
+        const isStale = (this.petEpoch.get(pet.id) || 0) !== startEpoch;
+        return fn(entry.drawable, isStale);
       } finally {
         this._releaseEntry(entry);
       }
     }
 
     let flight = this.inFlight.get(pet.id);
-    if (!flight) {
-      const epoch = this.petEpoch.get(pet.id) || 0;
-      flight = { promise: null, waiters: 0, entry: null, epoch };
-      flight.promise = (async () => {
-        const drawable = await this._decodeSheetDrawable(pet);
-        const entry = {
-          petId: pet.id,
-          drawable,
-          refs: flight.waiters,
-          pendingClose: false,
-          closed: false,
-        };
-        flight.entry = entry;
+    if (flight && flight.entry && (flight.entry.pendingClose || flight.entry.closed)) {
+      flight = null;
+    }
 
-        const isStale = (this.petEpoch.get(pet.id) || 0) !== flight.epoch;
-        if (isStale) {
-          this._retireEntry(entry);
-        } else {
-          const prev = this.activeEntry;
-          this.activeEntry = entry;
-          this.activePetId = pet.id;
-          if (prev && prev !== entry) {
-            this._retireEntry(prev);
+    if (!flight) {
+      const epoch = startEpoch;
+      flight = { promise: null, waiters: 0, entry: null, epoch, onlyIfActiveCell };
+      flight.promise = (async () => {
+        try {
+          const drawable = await this._decodeSheetDrawable(pet);
+          const entry = {
+            petId: pet.id,
+            drawable,
+            refs: flight.waiters,
+            pendingClose: false,
+            closed: false,
+          };
+          flight.entry = entry;
+
+          const isStale = (this.petEpoch.get(pet.id) || 0) !== flight.epoch;
+          const abandonedActiveCell = flight.onlyIfActiveCell && this.activeCellPetId !== pet.id;
+          if (isStale || abandonedActiveCell) {
+            this._retireEntry(entry);
+          } else {
+            const prev = this.activeEntry;
+            this.activeEntry = entry;
+            this.activePetId = pet.id;
+            if (prev && prev !== entry) {
+              this._retireEntry(prev);
+            }
+            this._scheduleSheetEviction();
           }
-          this._scheduleSheetEviction();
-        }
-        return entry;
-      })();
-      this.inFlight.set(pet.id, flight);
-      flight.promise
-        .finally(() => {
+          return entry;
+        } finally {
           if (this.inFlight.get(pet.id) === flight) {
             this.inFlight.delete(pet.id);
           }
-        })
-        .catch(() => {});
+        }
+      })();
+      this.inFlight.set(pet.id, flight);
+    } else if (!onlyIfActiveCell) {
+      flight.onlyIfActiveCell = false;
     }
 
     if (flight.entry) {
@@ -288,7 +302,8 @@ export class SpriteSheetCache {
     let entry = null;
     try {
       entry = await flight.promise;
-      return fn(entry.drawable);
+      const isStale = (this.petEpoch.get(pet.id) || 0) !== startEpoch;
+      return fn(entry.drawable, isStale);
     } catch (err) {
       if (!entry && !flight.entry) {
         flight.waiters = Math.max(0, flight.waiters - 1);
@@ -304,7 +319,7 @@ export class SpriteSheetCache {
   _sliceRow(pet, sheet, row) {
     const verMeta = SPRITE_VERSIONS[pet.spriteVersionNumber] || SPRITE_VERSIONS[3];
     const maxRow = verMeta.rows - 1;
-    const clampedRow = Math.max(0, Math.min(maxRow, row));
+    const clampedRow = sanitizeIndex(row, maxRow);
     const sy = clampedRow * CELL_HEIGHT;
 
     for (let col = 0; col < COLUMNS; col += 1) {
@@ -330,8 +345,8 @@ export class SpriteSheetCache {
     }
 
     const verMeta = SPRITE_VERSIONS[pet.spriteVersionNumber] || SPRITE_VERSIONS[3];
-    const clampedRow = Math.max(0, Math.min(verMeta.rows - 1, row));
-    const clampedCol = Math.max(0, Math.min(COLUMNS - 1, col));
+    const clampedRow = sanitizeIndex(row, verMeta.rows - 1);
+    const clampedCol = sanitizeIndex(col, COLUMNS - 1);
     const key = this._cacheKey(pet.id, clampedRow, clampedCol);
 
     const cached = this.cellCache.get(key);
@@ -340,25 +355,30 @@ export class SpriteSheetCache {
       return cached;
     }
 
-    return this._withSheet(pet, (sheet) => {
-      this._sliceRow(pet, sheet, clampedRow);
-      return this.cellCache.get(key) || null;
-    });
+    return this._withSheet(
+      pet,
+      (sheet, isStale) => {
+        if (isStale || this.activeCellPetId !== pet.id) return null;
+        this._sliceRow(pet, sheet, clampedRow);
+        return this.cellCache.get(key) || null;
+      },
+      { onlyIfActiveCell: true },
+    );
   }
 
   getCachedCell(pet, row, col) {
     if (!pet) return null;
     const verMeta = SPRITE_VERSIONS[pet.spriteVersionNumber] || SPRITE_VERSIONS[3];
-    const clampedRow = Math.max(0, Math.min(verMeta.rows - 1, row));
-    const clampedCol = Math.max(0, Math.min(COLUMNS - 1, col));
+    const clampedRow = sanitizeIndex(row, verMeta.rows - 1);
+    const clampedCol = sanitizeIndex(col, COLUMNS - 1);
     return this.cellCache.get(this._cacheKey(pet.id, clampedRow, clampedCol)) || null;
   }
 
   async getPreviewCell(pet, row, col) {
     if (!pet) return null;
     const verMeta = SPRITE_VERSIONS[pet.spriteVersionNumber] || SPRITE_VERSIONS[3];
-    const clampedRow = Math.max(0, Math.min(verMeta.rows - 1, row));
-    const clampedCol = Math.max(0, Math.min(COLUMNS - 1, col));
+    const clampedRow = sanitizeIndex(row, verMeta.rows - 1);
+    const clampedCol = sanitizeIndex(col, COLUMNS - 1);
     const key = this._cacheKey(pet.id, clampedRow, clampedCol);
 
     const cached = this.previewCache.get(key);
@@ -373,7 +393,7 @@ export class SpriteSheetCache {
       return activeCell;
     }
 
-    return this._withSheet(pet, (sheet) => {
+    return this._withSheet(pet, (sheet, isStale) => {
       const cell = makeCanvas(CELL_WIDTH, CELL_HEIGHT);
       const ctx = cell.getContext('2d');
       if (!ctx) return null;
@@ -389,22 +409,48 @@ export class SpriteSheetCache {
         CELL_WIDTH,
         CELL_HEIGHT,
       );
-      this._touchLRU(this.previewCache, key, cell, MAX_PREVIEW_CACHE);
+      if (!isStale) {
+        this._touchLRU(this.previewCache, key, cell, MAX_PREVIEW_CACHE);
+      }
       return cell;
     });
   }
 
   drawCellToCanvas(canvas, cellDrawable) {
     if (!canvas || !cellDrawable) return;
-    if (canvas.width !== CELL_WIDTH || canvas.height !== CELL_HEIGHT) {
-      canvas.width = CELL_WIDTH;
-      canvas.height = CELL_HEIGHT;
+    const dpr =
+      typeof window !== 'undefined' &&
+      Number.isFinite(window.devicePixelRatio) &&
+      window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    const targetW =
+      canvas.clientWidth > 0 ? Math.max(1, Math.round(canvas.clientWidth * dpr)) : CELL_WIDTH;
+    const targetH =
+      canvas.clientHeight > 0 ? Math.max(1, Math.round(canvas.clientHeight * dpr)) : CELL_HEIGHT;
+
+    const prev = this._lastCanvasState.get(canvas);
+    if (
+      prev &&
+      prev.drawable === cellDrawable &&
+      prev.width === targetW &&
+      prev.height === targetH &&
+      canvas.width === targetW &&
+      canvas.height === targetH
+    ) {
+      return;
+    }
+
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(cellDrawable, 0, 0, CELL_WIDTH, CELL_HEIGHT, 0, 0, canvas.width, canvas.height);
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.drawImage(cellDrawable, 0, 0, CELL_WIDTH, CELL_HEIGHT, 0, 0, targetW, targetH);
+    this._lastCanvasState.set(canvas, { drawable: cellDrawable, width: targetW, height: targetH });
   }
 }
 

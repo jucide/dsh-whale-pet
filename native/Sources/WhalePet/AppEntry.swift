@@ -2,12 +2,12 @@ import AppKit
 import SwiftUI
 import Darwin
 
-// MARK: - Race-Free POSIX Single-Instance File Lock
+// MARK: - Race-Free POSIX Single-Instance File Lock (with Reload Handoff)
 
 private final class SingleInstanceLock {
     private var fd: Int32 = -1
 
-    init?(lockFileName: String) {
+    init?(lockFileName: String, authoritative: Bool) {
         let dir = PetSettings.settingsDirectory
         let fm = FileManager.default
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -16,11 +16,75 @@ private final class SingleInstanceLock {
         let opened = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard opened >= 0 else { return nil }
         _ = fcntl(opened, F_SETFD, FD_CLOEXEC)
-        guard flock(opened, LOCK_EX | LOCK_NB) == 0 else {
+
+        var acquired = (flock(opened, LOCK_EX | LOCK_NB) == 0)
+        if !acquired {
+            // Ride out an in-flight plugin reload teardown (up to ~1s)
+            for _ in 0..<20 {
+                usleep(50_000)
+                if flock(opened, LOCK_EX | LOCK_NB) == 0 {
+                    acquired = true
+                    break
+                }
+            }
+        }
+
+        if !acquired && authoritative {
+            // Authoritative host launch replaces stale/orphaned WhalePet holding old token/ports
+            if let holderPid = Self.readPid(from: opened),
+               holderPid > 1,
+               holderPid != getpid(),
+               Self.isWhalePetProcess(pid: holderPid) {
+                _ = Darwin.kill(holderPid, SIGTERM)
+                for _ in 0..<20 {
+                    usleep(50_000)
+                    if flock(opened, LOCK_EX | LOCK_NB) == 0 {
+                        acquired = true
+                        break
+                    }
+                }
+            }
+        }
+
+        guard acquired else {
             Darwin.close(opened)
             return nil
         }
+
+        Self.writeCurrentPid(to: opened)
         self.fd = opened
+    }
+
+    private static func readPid(from fd: Int32) -> pid_t? {
+        guard lseek(fd, 0, SEEK_SET) == 0 else { return nil }
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = Darwin.read(fd, &buf, buf.count)
+        guard n > 0 else { return nil }
+        let str = String(decoding: buf.prefix(n), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let v = Int32(str), v > 1 else { return nil }
+        return pid_t(v)
+    }
+
+    private static func writeCurrentPid(to fd: Int32) {
+        _ = ftruncate(fd, 0)
+        _ = lseek(fd, 0, SEEK_SET)
+        let payload = "\(getpid())\n"
+        payload.withCString { cstr in
+            _ = Darwin.write(fd, cstr, strlen(cstr))
+        }
+    }
+
+    private static func isWhalePetProcess(pid: pid_t) -> Bool {
+        if let app = NSRunningApplication(processIdentifier: pid),
+           app.bundleIdentifier == "com.deepseek.dsh.whalepet" {
+            return true
+        }
+        var pathBuf = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let ret = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+        guard ret > 0 else { return false }
+        let path = String(decoding: pathBuf.prefix(Int(ret)), as: UTF8.self)
+        return path.hasSuffix("/WhalePet") || path.contains("WhalePet.app/Contents/MacOS/WhalePet")
     }
 
     func release() {
@@ -39,11 +103,13 @@ private final class SingleInstanceLock {
 @main
 @MainActor
 final class WhalePetApp: NSObject, NSApplicationDelegate {
+    private let initialParentPid: pid_t = getppid()
     private var statusItem: NSStatusItem?
-    private var catalog: SpriteCatalog!
-    private var bridge: DshBridge!
-    private var controller: PetOverlayController!
+    private var catalog: SpriteCatalog?
+    private var bridge: DshBridge?
+    private var controller: PetOverlayController?
     private var parentExitSource: DispatchSourceProcess?
+    private var sigtermSource: DispatchSourceSignal?
     private var watchedParentPid: pid_t = 0
     private var instanceLock: SingleInstanceLock?
 
@@ -59,7 +125,7 @@ final class WhalePetApp: NSObject, NSApplicationDelegate {
 
     private func parseUInt16Arg(_ flag: String, default fallback: UInt16) -> UInt16 {
         let args = CommandLine.arguments
-        if let idx = args.firstIndex(of: flag), idx + 1 < args.count, let v = UInt16(args[idx + 1]) {
+        if let idx = args.firstIndex(of: flag), idx + 1 < args.count, let v = UInt16(args[idx + 1]), v > 0 {
             return v
         }
         return fallback
@@ -74,27 +140,50 @@ final class WhalePetApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Race-free atomic lock deduplication (prevents two launches from killing each other)
-        guard let lock = SingleInstanceLock(lockFileName: "whale.lock") else {
-            NSApp.terminate(nil)
-            return
-        }
-        self.instanceLock = lock
+        // Read & immediately scrub bridge secret before spawning any child process (e.g. screencapture)
+        let rawAuthToken = ProcessInfo.processInfo.environment["DSH_WHALE_PET_TOKEN"] ?? ""
+        _ = unsetenv("DSH_WHALE_PET_TOKEN")
 
         let bridgePort = parseUInt16Arg("--bridge-port", default: 47829)
         let pushPort = parseUInt16Arg("--push-port", default: 47830)
         watchedParentPid = parsePidArg("--parent-pid")
 
-        catalog = SpriteCatalog()
-        bridge = DshBridge(bridgePort: bridgePort, pushPort: pushPort)
-        controller = PetOverlayController(catalog: catalog, bridge: bridge)
+        let authoritative = !rawAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || watchedParentPid > 1
 
-        startParentHostWatchdogIfNeeded()
+        // Race-free atomic lock deduplication with clean plugin-reload handoff
+        guard let lock = SingleInstanceLock(lockFileName: "whale.lock", authoritative: authoritative) else {
+            NSApp.terminate(nil)
+            return
+        }
+        self.instanceLock = lock
+
+        // Arm parent watchdog BEFORE creating bridge/UI so an already-exited host exits cleanly without flashing UI
+        guard startParentHostWatchdogIfNeeded() else {
+            NSApp.terminate(nil)
+            return
+        }
+
+        installSigtermHandler()
+        setupMainMenu()
+
+        let catalog = SpriteCatalog()
+        let bridge = DshBridge(bridgePort: bridgePort, pushPort: pushPort, authToken: rawAuthToken)
+        bridge.onShutdownRequested = {
+            NSApp.terminate(nil)
+        }
+        let controller = PetOverlayController(catalog: catalog, bridge: bridge)
+
+        self.catalog = catalog
+        self.bridge = bridge
+        self.controller = controller
+
         setupMenuBar()
         controller.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         parentExitSource?.cancel()
         parentExitSource = nil
         controller?.shutdown()
@@ -102,27 +191,98 @@ final class WhalePetApp: NSObject, NSApplicationDelegate {
         instanceLock?.release()
     }
 
-    /// Exit automatically if the parent DeepSeek Harness host process exits using kernel kqueue
-    /// (ZERO polling timers / 0 wakeups/hour vs previous 3s Timer!)
-    private func startParentHostWatchdogIfNeeded() {
-        guard watchedParentPid > 1 else { return }
-        let pid = watchedParentPid
-        if kill(pid, 0) != 0 && errno == ESRCH {
-            controller.hideOverlay()
+    /// Handle SIGTERM cleanly so Cordis host teardown runs applicationWillTerminate & flushes settings/cache.
+    private func installSigtermHandler() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler {
             NSApp.terminate(nil)
-            return
         }
+        source.resume()
+        sigtermSource = source
+    }
+
+    /// Standard Edit & Window key equivalents (Cmd+C/V/X/A/Z in Quick Chat, Cmd+W in Settings)
+    /// without showing a menu bar under `.accessory` activation policy.
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "退出小鲸娘", action: #selector(menuQuit), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    /// Exit automatically if the parent DeepSeek Harness host process exits using kernel kqueue
+    /// (ZERO polling timers / 0 wakeups/hour, race-free arm-before-verify against TOCTOU/zombies/PID-reuse).
+    private func startParentHostWatchdogIfNeeded() -> Bool {
+        guard watchedParentPid > 1 else { return true }
+        let pid = watchedParentPid
+
+        // 1. Arm kqueue NOTE_EXIT BEFORE checking liveness so an exit in between cannot be missed
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
         source.setEventHandler { [weak self] in
             Task { @MainActor in
                 self?.parentExitSource?.cancel()
                 self?.parentExitSource = nil
-                self?.controller.hideOverlay()
+                self?.controller?.hideOverlay()
                 NSApp.terminate(nil)
             }
         }
         source.resume()
         parentExitSource = source
+
+        // 2. Verify parent is still alive, accessible, non-zombie, and not reparented away from us
+        let alive: Bool = {
+            if Darwin.kill(pid, 0) != 0 {
+                // Both ESRCH (gone) and EPERM (PID recycled by another UID) mean our parent is dead
+                return false
+            }
+            if initialParentPid == pid && getppid() != pid {
+                return false
+            }
+            var info = proc_bsdinfo()
+            let sz = Int32(MemoryLayout<proc_bsdinfo>.stride)
+            let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sz)
+            if ret == sz {
+                if info.pbi_status == UInt32(SZOMB) {
+                    return false
+                }
+            } else if ret <= 0 && errno == ESRCH {
+                return false
+            }
+            return true
+        }()
+
+        if !alive {
+            parentExitSource?.cancel()
+            parentExitSource = nil
+            return false
+        }
+        return true
     }
 
     private func setupMenuBar() {
@@ -143,6 +303,7 @@ final class WhalePetApp: NSObject, NSApplicationDelegate {
 extension WhalePetApp: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        guard let controller, let catalog else { return }
 
         let toggleItem = NSMenuItem(
             title: controller.isOverlayVisible ? "隐藏迷你界面" : "显示迷你界面",
@@ -197,15 +358,15 @@ extension WhalePetApp: NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
-    @objc private func menuToggleMini() { controller.toggleOverlayVisibility() }
-    @objc private func menuQuickChat() { controller.showOverlay(wave: false); controller.openQuickChat() }
-    @objc private func menuUnstash() { controller.unstashFromEdge() }
-    @objc private func menuOpenDSH() { bridge.openDeepSeekHarness(conversationId: nil) }
-    @objc private func menuOpenSettings() { controller.openSettingsWindow() }
+    @objc private func menuToggleMini() { controller?.toggleOverlayVisibility() }
+    @objc private func menuQuickChat() { controller?.showOverlay(wave: false); controller?.openQuickChat() }
+    @objc private func menuUnstash() { controller?.unstashFromEdge() }
+    @objc private func menuOpenDSH() { bridge?.openDeepSeekHarness(conversationId: nil) }
+    @objc private func menuOpenSettings() { controller?.openSettingsWindow() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
     @objc private func menuSelectPet(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
+        guard let controller, let id = sender.representedObject as? String else { return }
         controller.settings.pureMiniMode = false
         controller.settings.selectedPetId = id
         controller.showOverlay(wave: true)
@@ -213,6 +374,7 @@ extension WhalePetApp: NSMenuDelegate {
     }
 
     @objc private func menuTogglePureMini() {
+        guard let controller else { return }
         controller.settings.pureMiniMode.toggle()
         controller.showOverlay(wave: false)
     }

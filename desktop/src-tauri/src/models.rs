@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -65,8 +65,10 @@ pub fn atomic_write_private_file(target: &Path, data: &[u8]) -> Result<(), Strin
     let parent = target
         .parent()
         .ok_or_else(|| "Target file has no parent directory".to_string())?;
-    crate::platform::ensure_dir_private(parent)
-        .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+    if !parent.as_os_str().is_empty() {
+        crate::platform::ensure_dir_private(parent)
+            .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+    }
 
     let tmp_name = format!(
         ".{}.tmp-{}",
@@ -254,35 +256,128 @@ fn default_true() -> bool {
     true
 }
 
+fn de_selected_pet_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::String(s) => s,
+        _ => default_selected_pet_id(),
+    })
+}
+
+fn de_bool_default_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(v.as_bool().unwrap_or(false))
+}
+
+fn de_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(v.as_bool().unwrap_or(true))
+}
+
+fn de_mascot_width<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(v.as_f64().unwrap_or_else(default_mascot_width_px))
+}
+
+fn de_glass_tint_opacity<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(v.as_f64().unwrap_or_else(default_glass_tint_opacity))
+}
+
+fn de_visibility_mode<'de, D>(deserializer: D) -> Result<PetVisibilityMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
+fn de_stashed_edge<'de, D>(deserializer: D) -> Result<Option<StashedEdge>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(v).unwrap_or(None))
+}
+
+fn de_positions_by_display<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, DisplayPosition>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Object(map) = v else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (k, val) in map {
+        if let Ok(pos) = serde_json::from_value::<DisplayPosition>(val) {
+            out.insert(k, pos);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PetSettings {
-    #[serde(default = "default_selected_pet_id")]
+    #[serde(
+        default = "default_selected_pet_id",
+        deserialize_with = "de_selected_pet_id"
+    )]
     pub selected_pet_id: String,
+    #[serde(deserialize_with = "de_bool_default_false")]
     pub pure_mini_mode: bool,
-    #[serde(default = "default_mascot_width_px")]
+    #[serde(
+        default = "default_mascot_width_px",
+        deserialize_with = "de_mascot_width"
+    )]
     pub mascot_width_px: f64,
-    #[serde(default = "default_glass_tint_opacity")]
+    #[serde(
+        default = "default_glass_tint_opacity",
+        deserialize_with = "de_glass_tint_opacity"
+    )]
     pub glass_tint_opacity: f64,
+    #[serde(deserialize_with = "de_visibility_mode")]
     pub visibility_mode: PetVisibilityMode,
+    #[serde(deserialize_with = "de_bool_default_false")]
     pub auto_hide_pill_when_far: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
     pub gaze_tracking_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
     pub gentle_float_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
     pub hover_jump_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
     pub throw_physics_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
     pub edge_stash_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
     pub sound_effects_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
     pub show_welcome_on_first_run: bool,
+    #[serde(deserialize_with = "de_bool_default_false")]
     pub has_seen_welcome: bool,
+    #[serde(deserialize_with = "de_stashed_edge")]
     pub stashed_edge: Option<StashedEdge>,
-    pub positions_by_display: HashMap<String, DisplayPosition>,
+    #[serde(deserialize_with = "de_positions_by_display")]
+    pub positions_by_display: BTreeMap<String, DisplayPosition>,
 }
 
 impl Default for PetSettings {
@@ -303,15 +398,21 @@ impl Default for PetSettings {
             show_welcome_on_first_run: true,
             has_seen_welcome: false,
             stashed_edge: None,
-            positions_by_display: HashMap::new(),
+            positions_by_display: BTreeMap::new(),
         }
     }
 }
 
 impl PetSettings {
     pub fn normalize(&mut self) {
-        if self.selected_pet_id.trim().is_empty() {
+        let trimmed_pet_id = self.selected_pet_id.trim();
+        if trimmed_pet_id.is_empty() {
             self.selected_pet_id = default_selected_pet_id();
+        } else if trimmed_pet_id.len() != self.selected_pet_id.len() {
+            self.selected_pet_id = trimmed_pet_id.to_string();
+        }
+        if self.pure_mini_mode {
+            self.stashed_edge = None;
         }
         if !self.mascot_width_px.is_finite() {
             self.mascot_width_px = default_mascot_width_px();
@@ -726,6 +827,13 @@ pub struct HotkeyPayload {
     pub shortcut: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerStatePayload {
+    pub paused: bool,
+    pub low_power_mode: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +934,47 @@ mod tests {
         assert_eq!(PetSpriteVersion::detect(1536, 3536), Some(PetSpriteVersion::V3));
         assert_eq!(PetSpriteVersion::detect(1536, 1000), None);
         assert_eq!(PetSpriteVersion::detect(1024, 3536), None);
+    }
+
+    #[test]
+    fn settings_resilient_to_nulls_and_invalid_variants() {
+        let raw = r#"{
+            "selectedPetId": "  sakura-whale  ",
+            "pureMiniMode": true,
+            "mascotWidthPx": null,
+            "glassTintOpacity": "bad",
+            "visibilityMode": "bogus-mode",
+            "gazeTrackingEnabled": null,
+            "gentleFloatEnabled": false,
+            "hoverJumpEnabled": "yes",
+            "stashedEdge": "top",
+            "positionsByDisplay": {
+                "good": {"centerX": 120.0, "centerY": 240.0},
+                "corrupt": {"centerX": null, "centerY": 100.0}
+            }
+        }"#;
+        let mut s: PetSettings = serde_json::from_str(raw).unwrap();
+        s.normalize();
+        assert_eq!(s.selected_pet_id, "sakura-whale");
+        assert!(s.pure_mini_mode);
+        assert_eq!(s.mascot_width_px, 112.0);
+        assert_eq!(s.glass_tint_opacity, 0.24);
+        assert_eq!(s.visibility_mode, PetVisibilityMode::Always);
+        assert!(s.gaze_tracking_enabled);
+        assert!(!s.gentle_float_enabled);
+        assert!(s.hover_jump_enabled);
+        assert!(s.throw_physics_enabled);
+        assert!(s.edge_stash_enabled);
+        assert!(s.sound_effects_enabled);
+        assert!(s.stashed_edge.is_none());
+        assert_eq!(s.positions_by_display.len(), 1);
+        assert!(s.positions_by_display.contains_key("good"));
+
+        // pure_mini_mode clears stashed_edge on normalize
+        let mut s2 = PetSettings::default();
+        s2.pure_mini_mode = true;
+        s2.stashed_edge = Some(StashedEdge::Left);
+        s2.normalize();
+        assert!(s2.stashed_edge.is_none());
     }
 }

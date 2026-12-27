@@ -2,16 +2,19 @@
 set -euo pipefail
 
 NATIVE_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$NATIVE_DIR/.." && pwd)"
 DIST_DIR="$NATIVE_DIR/dist"
 APP_BUNDLE="$DIST_DIR/WhalePet.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 
+APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version", "1.1.0"))' "$ROOT_DIR/package.json")"
+
 echo "[1/5] Generating 4 Moe Whale-Girl V3 spritesheets..."
 python3 "$NATIVE_DIR/Scripts/generate_whale_sprites.py"
 
-echo "[2/5] Compiling Swift 6 release binary..."
+echo "[2/5] Compiling Swift 6 release binary (v$APP_VERSION, WMO + dead_strip)..."
 mkdir -p "$NATIVE_DIR/.build/release"
 BIN_PATH="$NATIVE_DIR/.build/release/WhalePet"
 SDK_PATH="$(xcrun --show-sdk-path)"
@@ -20,20 +23,21 @@ while IFS= read -r -d '' f; do
     SWIFT_FILES+=("$f")
 done < <(find "$NATIVE_DIR/Sources/WhalePet" -name "*.swift" -print0 | sort -z)
 
-swiftc -O -parse-as-library \
+swiftc -O -whole-module-optimization -parse-as-library \
     -sdk "$SDK_PATH" \
     -target "arm64-apple-macosx14.0" \
     -swift-version 6 \
+    -Xlinker -dead_strip \
     -Xlinker -sectcreate -Xlinker __RESTRICT -Xlinker __restrict -Xlinker /dev/null \
     -framework AppKit \
     -framework SwiftUI \
     -framework Carbon \
     -framework Network \
     -framework ImageIO \
-    -framework ServiceManagement \
-    -framework ApplicationServices \
     "${SWIFT_FILES[@]}" \
     -o "$BIN_PATH"
+
+strip -x "$BIN_PATH"
 
 echo "[3/5] Assembling WhalePet.app bundle..."
 rm -rf "$APP_BUNDLE"
@@ -99,8 +103,8 @@ with open(dst, "wb") as f:
     f.write(icns)
 PY
 
-echo "[4/5] Writing Info.plist..."
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+echo "[4/5] Writing Info.plist (version $APP_VERSION)..."
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -122,7 +126,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -144,8 +148,12 @@ PLIST
 
 echo "[5/5] Code signing bundle (Hardened Runtime + strict verification)..."
 SIGN_ID="${WHALE_PET_SIGN_IDENTITY:--}"
-codesign --force --options runtime --sign "$SIGN_ID" "$APP_BUNDLE"
+SIGN_ARGS=(--force --options runtime --sign "$SIGN_ID")
+if [[ "$SIGN_ID" != "-" ]]; then
+    SIGN_ARGS+=(--timestamp)
+fi
+codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
 codesign --verify --strict --verbose=2 "$APP_BUNDLE"
 
-echo "SUCCESS: Built $APP_BUNDLE"
+echo "SUCCESS: Built $APP_BUNDLE (v$APP_VERSION)"
 ls -lh "$APP_BUNDLE/Contents/MacOS/WhalePet"

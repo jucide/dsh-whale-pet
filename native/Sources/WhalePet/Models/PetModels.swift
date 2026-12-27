@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Darwin
 
 // MARK: - Spritesheet Contract (V1 / V2 / V3 192x208 8-column sheets)
 
@@ -106,6 +107,81 @@ struct LocalPetManifest: Codable {
     let spritesheetPath: String?
 }
 
+// MARK: - Private Atomic File Writer (0700 dir + 0600 O_CREAT|O_EXCL temp + rename)
+
+enum AtomicPrivateFile {
+    static func write(_ data: Data, to targetURL: URL, directory: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        _ = chmod(directory.path, 0o700)
+
+        let tmpName = ".\(targetURL.lastPathComponent).tmp-\(getpid())-\(UUID().uuidString.prefix(8))"
+        let tmpURL = directory.appendingPathComponent(tmpName)
+        let fd = Darwin.open(tmpURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+
+        var writeOK = true
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    writeOK = false
+                    break
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        if writeOK {
+            _ = fsync(fd)
+        }
+        Darwin.close(fd)
+
+        if writeOK {
+            if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
+                _ = Darwin.unlink(tmpURL.path)
+            }
+        } else {
+            _ = Darwin.unlink(tmpURL.path)
+        }
+    }
+}
+
+// MARK: - Serialized Deduplicated Settings Persistence
+
+private final class PetSettingsStore: @unchecked Sendable {
+    static let shared = PetSettingsStore()
+    private let queue = DispatchQueue(label: "com.deepseek.dsh.whalepet.settings", qos: .utility)
+    private var lastSavedData: Data? = nil
+
+    func seedLastSaved(_ data: Data) {
+        queue.async { [weak self] in
+            self?.lastSavedData = data
+        }
+    }
+
+    func saveAsync(_ data: Data, target: URL, directory: URL) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.lastSavedData == data { return }
+            AtomicPrivateFile.write(data, to: target, directory: directory)
+            self.lastSavedData = data
+        }
+    }
+
+    func saveSync(_ data: Data, target: URL, directory: URL) {
+        queue.sync {
+            if self.lastSavedData == data { return }
+            AtomicPrivateFile.write(data, to: target, directory: directory)
+            self.lastSavedData = data
+        }
+    }
+}
+
 // MARK: - Placement & Settings (~/.dsh/whale-pet/settings.json)
 
 enum PetVisibilityMode: String, Codable, CaseIterable, Identifiable {
@@ -149,6 +225,7 @@ struct PetSettings: Codable, Equatable {
     var showWelcomeOnFirstRun: Bool = true
     var hasSeenWelcome: Bool = false
     var stashedEdge: StashedEdge? = nil
+    var lastDisplayKey: String? = nil
     var positionsByDisplay: [String: DisplayPosition] = [:]
 
     init() {}
@@ -156,26 +233,62 @@ struct PetSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = PetSettings()
-        selectedPetId = try c.decodeIfPresent(String.self, forKey: .selectedPetId) ?? d.selectedPetId
-        pureMiniMode = try c.decodeIfPresent(Bool.self, forKey: .pureMiniMode) ?? d.pureMiniMode
-        mascotWidthPx = try c.decodeIfPresent(Double.self, forKey: .mascotWidthPx) ?? d.mascotWidthPx
-        glassTintOpacity = try c.decodeIfPresent(Double.self, forKey: .glassTintOpacity) ?? d.glassTintOpacity
-        visibilityMode = try c.decodeIfPresent(PetVisibilityMode.self, forKey: .visibilityMode) ?? d.visibilityMode
-        autoHidePillWhenFar = try c.decodeIfPresent(Bool.self, forKey: .autoHidePillWhenFar) ?? d.autoHidePillWhenFar
-        gazeTrackingEnabled = try c.decodeIfPresent(Bool.self, forKey: .gazeTrackingEnabled) ?? d.gazeTrackingEnabled
-        gentleFloatEnabled = try c.decodeIfPresent(Bool.self, forKey: .gentleFloatEnabled) ?? d.gentleFloatEnabled
-        hoverJumpEnabled = try c.decodeIfPresent(Bool.self, forKey: .hoverJumpEnabled) ?? d.hoverJumpEnabled
-        throwPhysicsEnabled = try c.decodeIfPresent(Bool.self, forKey: .throwPhysicsEnabled) ?? d.throwPhysicsEnabled
-        edgeStashEnabled = try c.decodeIfPresent(Bool.self, forKey: .edgeStashEnabled) ?? d.edgeStashEnabled
-        soundEffectsEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEffectsEnabled) ?? d.soundEffectsEnabled
-        showWelcomeOnFirstRun = try c.decodeIfPresent(Bool.self, forKey: .showWelcomeOnFirstRun) ?? d.showWelcomeOnFirstRun
-        hasSeenWelcome = try c.decodeIfPresent(Bool.self, forKey: .hasSeenWelcome) ?? d.hasSeenWelcome
-        stashedEdge = try c.decodeIfPresent(StashedEdge.self, forKey: .stashedEdge) ?? d.stashedEdge
-        positionsByDisplay = try c.decodeIfPresent([String: DisplayPosition].self, forKey: .positionsByDisplay) ?? d.positionsByDisplay
+        selectedPetId = (try? c.decodeIfPresent(String.self, forKey: .selectedPetId)) ?? d.selectedPetId
+        pureMiniMode = (try? c.decodeIfPresent(Bool.self, forKey: .pureMiniMode)) ?? d.pureMiniMode
+        mascotWidthPx = (try? c.decodeIfPresent(Double.self, forKey: .mascotWidthPx)) ?? d.mascotWidthPx
+        glassTintOpacity = (try? c.decodeIfPresent(Double.self, forKey: .glassTintOpacity)) ?? d.glassTintOpacity
+        visibilityMode = (try? c.decodeIfPresent(PetVisibilityMode.self, forKey: .visibilityMode)) ?? d.visibilityMode
+        autoHidePillWhenFar = (try? c.decodeIfPresent(Bool.self, forKey: .autoHidePillWhenFar)) ?? d.autoHidePillWhenFar
+        gazeTrackingEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .gazeTrackingEnabled)) ?? d.gazeTrackingEnabled
+        gentleFloatEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .gentleFloatEnabled)) ?? d.gentleFloatEnabled
+        hoverJumpEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hoverJumpEnabled)) ?? d.hoverJumpEnabled
+        throwPhysicsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .throwPhysicsEnabled)) ?? d.throwPhysicsEnabled
+        edgeStashEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .edgeStashEnabled)) ?? d.edgeStashEnabled
+        soundEffectsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .soundEffectsEnabled)) ?? d.soundEffectsEnabled
+        showWelcomeOnFirstRun = (try? c.decodeIfPresent(Bool.self, forKey: .showWelcomeOnFirstRun)) ?? d.showWelcomeOnFirstRun
+        hasSeenWelcome = (try? c.decodeIfPresent(Bool.self, forKey: .hasSeenWelcome)) ?? d.hasSeenWelcome
+        stashedEdge = (try? c.decodeIfPresent(StashedEdge.self, forKey: .stashedEdge)) ?? d.stashedEdge
+        lastDisplayKey = (try? c.decodeIfPresent(String.self, forKey: .lastDisplayKey)) ?? d.lastDisplayKey
+        positionsByDisplay = (try? c.decodeIfPresent([String: DisplayPosition].self, forKey: .positionsByDisplay)) ?? d.positionsByDisplay
+        sanitize()
+    }
+
+    mutating func sanitize() {
+        let trimmedId = selectedPetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectedPetId = trimmedId.isEmpty ? "whale-chan" : trimmedId
+
+        if mascotWidthPx.isFinite {
+            mascotWidthPx = min(224.0, max(80.0, mascotWidthPx))
+        } else {
+            mascotWidthPx = 112.0
+        }
+
+        if glassTintOpacity.isFinite {
+            glassTintOpacity = min(0.65, max(0.05, glassTintOpacity))
+        } else {
+            glassTintOpacity = 0.24
+        }
+
+        if pureMiniMode {
+            stashedEdge = nil
+        }
+
+        if let key = lastDisplayKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            lastDisplayKey = key
+        } else {
+            lastDisplayKey = nil
+        }
+
+        positionsByDisplay = positionsByDisplay.filter { key, pos in
+            !key.isEmpty &&
+            pos.centerX.isFinite && pos.centerY.isFinite &&
+            abs(pos.centerX) <= 100_000.0 && abs(pos.centerY) <= 100_000.0
+        }
     }
 
     var mascotHeightPx: Double {
-        ceil(mascotWidthPx / (192.0 / 208.0))
+        let safeW = mascotWidthPx.isFinite ? min(224.0, max(80.0, mascotWidthPx)) : 112.0
+        return ceil(safeW / (192.0 / 208.0))
     }
 
     static var settingsDirectory: URL {
@@ -192,21 +305,35 @@ struct PetSettings: Codable, Equatable {
 
     static func load() -> PetSettings {
         guard let data = try? Data(contentsOf: settingsFileURL),
-              let decoded = try? JSONDecoder().decode(PetSettings.self, from: data) else {
+              var decoded = try? JSONDecoder().decode(PetSettings.self, from: data) else {
             return PetSettings()
+        }
+        decoded.sanitize()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let canonical = try? encoder.encode(decoded), canonical == data {
+            PetSettingsStore.shared.seedLastSaved(canonical)
         }
         return decoded
     }
 
-    func save() {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: Self.settingsDirectory, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: Self.settingsDirectory.path)
+    private func encodedSanitizedData() -> Data? {
+        var copy = self
+        copy.sanitize()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(self) {
-            try? data.write(to: Self.settingsFileURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.settingsFileURL.path)
-        }
+        return try? encoder.encode(copy)
+    }
+
+    /// Synchronous atomic flush (safe for shutdown/termination; drains any queued async save).
+    func save() {
+        guard let data = encodedSanitizedData() else { return }
+        PetSettingsStore.shared.saveSync(data, target: Self.settingsFileURL, directory: Self.settingsDirectory)
+    }
+
+    /// Background serialized deduplicated save (never blocks MainActor UI thread).
+    func saveAsync() {
+        guard let data = encodedSanitizedData() else { return }
+        PetSettingsStore.shared.saveAsync(data, target: Self.settingsFileURL, directory: Self.settingsDirectory)
     }
 }

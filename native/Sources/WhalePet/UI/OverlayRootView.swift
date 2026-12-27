@@ -101,6 +101,7 @@ struct GlassSurface: NSViewRepresentable {
 }
 
 private struct LiquidGlassCardBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
     var cornerRadius: CGFloat = 18
     var tintOpacity: Double = 0.24
     var borderTint: Color = .white
@@ -108,11 +109,25 @@ private struct LiquidGlassCardBackground: View {
     var shadowRadius: CGFloat = 14
     var shadowY: CGFloat = 6
 
+    private var topBorderOpacity: Double {
+        if borderTint == .white {
+            return colorScheme == .dark ? 0.24 : 0.68
+        }
+        return colorScheme == .dark ? 0.55 : 0.72
+    }
+
+    private var bottomBorderOpacity: Double {
+        if borderTint == .white {
+            return colorScheme == .dark ? 0.08 : 0.22
+        }
+        return 0.24
+    }
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(useLiveBlur ? max(0.01, tintOpacity) : min(0.88, tintOpacity + 0.50)))
-                .shadow(color: .black.opacity(0.13), radius: shadowRadius, x: 0, y: shadowY)
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(useLiveBlur ? 0.005 : min(0.88, tintOpacity + 0.50)))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.13), radius: shadowRadius, x: 0, y: shadowY)
             if useLiveBlur {
                 GlassSurface(
                     material: .hudWindow,
@@ -127,7 +142,7 @@ private struct LiquidGlassCardBackground: View {
             RoundedRectangle(cornerRadius: cornerRadius)
                 .stroke(
                     LinearGradient(
-                        colors: [borderTint.opacity(0.68), borderTint.opacity(0.22)],
+                        colors: [borderTint.opacity(topBorderOpacity), borderTint.opacity(bottomBorderOpacity)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
@@ -141,9 +156,12 @@ private struct LiquidGlassCardBackground: View {
 
 struct PetInteractionOverlay: NSViewRepresentable {
     var enableDrag: Bool = true
+    var enableDoubleClick: Bool = true
+    var toolTipText: String? = nil
     var onBeginDrag: (CGPoint) -> Void
     var onUpdateDrag: (CGPoint) -> Void
     var onEndDrag: (CGPoint, CGPoint, CGSize) -> Void
+    var onCancelDrag: (() -> Void)? = nil
     var onRightClick: () -> Void
     var onDoubleClick: () -> Void
 
@@ -155,18 +173,23 @@ struct PetInteractionOverlay: NSViewRepresentable {
 
     func updateNSView(_ nsView: InteractionNSView, context: Context) {
         nsView.enableDrag = enableDrag
+        nsView.enableDoubleClick = enableDoubleClick
+        if nsView.toolTip != toolTipText { nsView.toolTip = toolTipText }
         nsView.onBeginDrag = onBeginDrag
         nsView.onUpdateDrag = onUpdateDrag
         nsView.onEndDrag = onEndDrag
+        nsView.onCancelDrag = onCancelDrag
         nsView.onRightClick = onRightClick
         nsView.onDoubleClick = onDoubleClick
     }
 
     final class InteractionNSView: NSView {
         var enableDrag: Bool = true
+        var enableDoubleClick: Bool = true
         var onBeginDrag: ((CGPoint) -> Void)?
         var onUpdateDrag: ((CGPoint) -> Void)?
         var onEndDrag: ((CGPoint, CGPoint, CGSize) -> Void)?
+        var onCancelDrag: (() -> Void)?
         var onRightClick: (() -> Void)?
         var onDoubleClick: (() -> Void)?
 
@@ -182,7 +205,7 @@ struct PetInteractionOverlay: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
-            if event.clickCount == 2 {
+            if enableDoubleClick && event.clickCount == 2 {
                 onDoubleClick?()
                 return
             }
@@ -193,9 +216,10 @@ struct PetInteractionOverlay: NSViewRepresentable {
             let localStart = convert(event.locationInWindow, from: nil)
             let boundsSize = self.bounds.size
             let endHandler = self.onEndDrag
-            var didEnd = false
+            let cancelHandler = self.onCancelDrag
+            var didFinish = false
             defer {
-                if !didEnd {
+                if !didFinish {
                     endHandler?(NSEvent.mouseLocation, localStart, boundsSize)
                 }
             }
@@ -205,7 +229,7 @@ struct PetInteractionOverlay: NSViewRepresentable {
             var keepTracking = true
             while keepTracking {
                 if !win.isVisible || (NSEvent.pressedMouseButtons & 1) == 0 {
-                    didEnd = true
+                    didFinish = true
                     endHandler?(NSEvent.mouseLocation, localStart, boundsSize)
                     break
                 }
@@ -224,16 +248,20 @@ struct PetInteractionOverlay: NSViewRepresentable {
                     case .leftMouseDragged:
                         self?.onUpdateDrag?(pt)
                     case .leftMouseUp:
-                        didEnd = true
+                        didFinish = true
                         endedThisSlice = true
                         keepTracking = false
                         endHandler?(pt, localStart, boundsSize)
                         stop.pointee = true
                     case .keyDown where nextEvent.keyCode == 53, .rightMouseDown, .applicationDefined:
-                        didEnd = true
+                        didFinish = true
                         endedThisSlice = true
                         keepTracking = false
-                        endHandler?(pt, localStart, boundsSize)
+                        if let cancelHandler {
+                            cancelHandler()
+                        } else {
+                            endHandler?(pt, localStart, boundsSize)
+                        }
                         stop.pointee = true
                     default:
                         break
@@ -306,6 +334,13 @@ struct OverlayRootView: View {
         self.bridge = controller.bridge
     }
 
+    private var maxAuxiliaryHeight: CGFloat {
+        let mascotAndPillHeight: CGFloat = controller.settings.pureMiniMode
+            ? 40
+            : (CGFloat(controller.settings.mascotHeightPx) + 46)
+        return max(140, PetOverlayController.canvasHeight - mascotAndPillHeight - 48)
+    }
+
     var body: some View {
         ZStack(alignment: controller.expandsUpward ? .bottom : .top) {
             Color.clear
@@ -339,14 +374,25 @@ struct OverlayRootView: View {
 
     @ViewBuilder
     private var auxiliarySurfaces: some View {
+        let auxBudget = maxAuxiliaryHeight
+        let approvalBudget: CGFloat = controller.isQuickChatOpen ? max(110, auxBudget - 128) : auxBudget
+
         VStack(spacing: 8) {
             if !bridge.pendingApprovals.isEmpty && !controller.isActivityStackOpen {
-                VStack(spacing: 6) {
+                let approvalCards = VStack(spacing: 6) {
                     ForEach(bridge.pendingApprovals) { req in
                         ApprovalReviewCard(request: req, controller: controller)
                     }
                 }
                 .padding(8)
+
+                Group {
+                    ViewThatFits(in: .vertical) {
+                        approvalCards.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { approvalCards }
+                            .frame(height: approvalBudget)
+                    }
+                }
                 .frame(width: 344)
                 .background(
                     LiquidGlassCardBackground(
@@ -363,7 +409,7 @@ struct OverlayRootView: View {
             }
 
             if controller.isActivityStackOpen {
-                ActivityStackView(controller: controller)
+                ActivityStackView(controller: controller, maxHeight: auxBudget)
                     .trackInteractiveRect("activity-stack")
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: controller.expandsUpward ? .bottom : .top)),
@@ -377,6 +423,7 @@ struct OverlayRootView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: controller.expandsUpward ? .bottom : .top)))
             }
         }
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: bridge.pendingApprovals.isEmpty)
         .animation(.spring(response: 0.26, dampingFraction: 0.84), value: controller.isActivityStackOpen)
         .animation(.spring(response: 0.26, dampingFraction: 0.84), value: controller.isQuickChatOpen)
     }
@@ -394,57 +441,87 @@ struct OverlayRootView: View {
 
         return VStack(spacing: 6) {
             if !controller.settings.pureMiniMode {
-                ZStack(alignment: .bottomLeading) {
-                    petMascotView
-                        .trackInteractiveRect("pet-mascot")
-
-                    if controller.isContextMenuOpen && !isStashed {
-                        FloatingContextMenu(controller: controller)
-                            .offset(x: -74, y: -4)
-                            .trackInteractiveRect("context-menu")
-                            .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomTrailing)))
+                petMascotView
+                    .trackInteractiveRect("pet-mascot")
+                    .overlay(alignment: .bottomLeading) {
+                        if controller.isContextMenuOpen && !isStashed {
+                            // trackInteractiveRect BEFORE .offset so tracked rect matches true visual coords!
+                            FloatingContextMenu(controller: controller)
+                                .trackInteractiveRect("context-menu")
+                                .offset(x: -74, y: -4)
+                                .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomTrailing)))
+                        }
                     }
-                }
-                .animation(.spring(response: 0.2, dampingFraction: 0.82), value: controller.isContextMenuOpen)
+                    .animation(.spring(response: 0.2, dampingFraction: 0.82), value: controller.isContextMenuOpen)
             }
 
             if !isStashed {
-                ZStack(alignment: .topLeading) {
-                    MiniControlPillView(controller: controller, bridge: bridge, useLiveBlur: pillOpacity > 0.15 && !controller.isLowPowerMode)
-                        .opacity(pillOpacity)
-                        .animation(.easeInOut(duration: 0.18), value: pillOpacity)
-                        .trackInteractiveRect("mini-pill")
-                        .overlay {
-                            if controller.settings.pureMiniMode {
-                                PetInteractionOverlay(
-                                    enableDrag: true,
-                                    onBeginDrag: { pt in controller.beginDrag(at: pt) },
-                                    onUpdateDrag: { pt in controller.updateDrag(at: pt) },
-                                    onEndDrag: { pt, localPt, viewSize in
-                                        controller.endDrag(at: pt) {
-                                            if localPt.x < viewSize.width * 0.5 {
-                                                controller.toggleQuickChat()
-                                            } else {
-                                                controller.toggleActivityStack()
-                                            }
+                MiniControlPillView(controller: controller, bridge: bridge, useLiveBlur: pillOpacity > 0.15 && !controller.isLowPowerMode)
+                    .opacity(pillOpacity)
+                    .animation(.easeInOut(duration: 0.18), value: pillOpacity)
+                    .trackInteractiveRect("mini-pill")
+                    .overlay {
+                        if controller.settings.pureMiniMode {
+                            PetInteractionOverlay(
+                                enableDrag: true,
+                                enableDoubleClick: false,
+                                toolTipText: "左键快捷对话 / 活动列表 · 拖拽移动 · 右键设置",
+                                onBeginDrag: { pt in controller.beginDrag(at: pt) },
+                                onUpdateDrag: { pt in controller.updateDrag(at: pt) },
+                                onEndDrag: { pt, localPt, viewSize in
+                                    controller.endDrag(at: pt) {
+                                        if localPt.x < viewSize.width * 0.5 {
+                                            controller.toggleQuickChat()
+                                        } else {
+                                            controller.toggleActivityStack()
                                         }
-                                    },
-                                    onRightClick: {
-                                        withAnimation(.spring(response: 0.2, dampingFraction: 0.82)) {
-                                            controller.isContextMenuOpen.toggle()
-                                        }
-                                    },
-                                    onDoubleClick: { controller.handlePetDoubleClick() }
-                                )
+                                    }
+                                },
+                                onCancelDrag: { controller.cancelDragFromInteraction() },
+                                onRightClick: {
+                                    withAnimation(.spring(response: 0.2, dampingFraction: 0.82)) {
+                                        controller.isContextMenuOpen.toggle()
+                                    }
+                                },
+                                onDoubleClick: {}
+                            )
+                        }
+                    }
+                    .onDrop(of: [UTType.fileURL], isTargeted: $controller.isFileDropTargeted) { providers in
+                        guard controller.settings.pureMiniMode else { return false }
+                        let hasFile = providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+                        guard hasFile else { return false }
+                        FileDropLoader.loadFileURLs(from: providers) { urls in
+                            guard !urls.isEmpty else { return }
+                            Task { @MainActor in
+                                controller.attachDroppedFileURLs(urls)
                             }
                         }
-
-                    if controller.settings.pureMiniMode && controller.isContextMenuOpen {
-                        FloatingContextMenu(controller: controller)
-                            .offset(x: -56, y: controller.expandsUpward ? -92 : 48)
-                            .trackInteractiveRect("context-menu")
+                        return true
                     }
-                }
+                    .overlay {
+                        if controller.settings.pureMiniMode && controller.isFileDropTargeted {
+                            Capsule()
+                                .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
+                                .foregroundStyle(Color.accentColor)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                        }
+                    }
+                    .overlay(alignment: .topLeading) {
+                        if controller.settings.pureMiniMode && controller.isContextMenuOpen {
+                            // trackInteractiveRect BEFORE .offset and rendered inside .overlay so pill never jumps!
+                            FloatingContextMenu(controller: controller)
+                                .trackInteractiveRect("context-menu")
+                                .offset(x: -36, y: controller.expandsUpward ? -96 : 48)
+                                .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: controller.expandsUpward ? .bottom : .top)))
+                        }
+                    }
+                    .animation(.spring(response: 0.2, dampingFraction: 0.82), value: controller.isContextMenuOpen)
+            } else if !controller.settings.pureMiniMode {
+                // Keep exact 40pt pill placeholder while stashed so mascot stays at y=62 (0pt vertical jump!)
+                Color.clear
+                    .frame(width: 1, height: 40)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -452,52 +529,56 @@ struct OverlayRootView: View {
     private var petMascotView: some View {
         ZStack(alignment: .topTrailing) {
             SpriteMascotLayerView(presenter: controller.spritePresenter)
-            .frame(width: CGFloat(controller.settings.mascotWidthPx), height: CGFloat(controller.settings.mascotHeightPx))
-            .contentShape(Rectangle())
-            .overlay(
-                PetInteractionOverlay(
-                    enableDrag: true,
-                    onBeginDrag: { pt in controller.beginDrag(at: pt) },
-                    onUpdateDrag: { pt in controller.updateDrag(at: pt) },
-                    onEndDrag: { pt, _, _ in controller.endDrag(at: pt) },
-                    onRightClick: {
-                        withAnimation(.spring(response: 0.2, dampingFraction: 0.82)) {
-                            controller.isContextMenuOpen.toggle()
-                        }
-                    },
-                    onDoubleClick: { controller.handlePetDoubleClick() }
+                .frame(width: CGFloat(controller.settings.mascotWidthPx), height: CGFloat(controller.settings.mascotHeightPx))
+                .contentShape(Rectangle())
+                .overlay(
+                    PetInteractionOverlay(
+                        enableDrag: true,
+                        enableDoubleClick: true,
+                        toolTipText: "点击展开活动 · 拖拽移动 · 双击唤起 DeepSeek Harness · 右键设置",
+                        onBeginDrag: { pt in controller.beginDrag(at: pt) },
+                        onUpdateDrag: { pt in controller.updateDrag(at: pt) },
+                        onEndDrag: { pt, _, _ in controller.endDrag(at: pt) },
+                        onCancelDrag: { controller.cancelDragFromInteraction() },
+                        onRightClick: {
+                            guard controller.settings.stashedEdge == nil else { return }
+                            withAnimation(.spring(response: 0.2, dampingFraction: 0.82)) {
+                                controller.isContextMenuOpen.toggle()
+                            }
+                        },
+                        onDoubleClick: { controller.handlePetDoubleClick() }
+                    )
                 )
-            )
-            .onHover { hovering in
-                controller.isHoveringPet = hovering
-                controller.refreshAnimationLoop(force: false)
-            }
-            .onDrop(of: [UTType.fileURL], isTargeted: $controller.isFileDropTargeted) { providers in
-                let hasFile = providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-                guard hasFile else { return false }
-                FileDropLoader.loadFileURLs(from: providers) { urls in
-                    guard !urls.isEmpty else { return }
-                    Task { @MainActor in
-                        controller.attachDroppedFileURLs(urls)
+                .onHover { hovering in
+                    controller.isHoveringPet = hovering
+                    controller.refreshAnimationLoop(force: false)
+                }
+                .onDrop(of: [UTType.fileURL], isTargeted: $controller.isFileDropTargeted) { providers in
+                    let hasFile = providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+                    guard hasFile else { return false }
+                    FileDropLoader.loadFileURLs(from: providers) { urls in
+                        guard !urls.isEmpty else { return }
+                        Task { @MainActor in
+                            controller.attachDroppedFileURLs(urls)
+                        }
+                    }
+                    return true
+                }
+                .overlay {
+                    if controller.isFileDropTargeted && !controller.settings.pureMiniMode {
+                        RoundedRectangle(cornerRadius: 18)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
+                            .foregroundStyle(Color.accentColor)
+                            .background(RoundedRectangle(cornerRadius: 18).fill(Color.accentColor.opacity(0.12)))
+                            .overlay(
+                                Text("松手附带文件")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(.ultraThinMaterial))
+                            )
                     }
                 }
-                return true
-            }
-            .overlay {
-                if controller.isFileDropTargeted {
-                    RoundedRectangle(cornerRadius: 18)
-                        .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
-                        .foregroundStyle(Color.accentColor)
-                        .background(RoundedRectangle(cornerRadius: 18).fill(Color.accentColor.opacity(0.12)))
-                        .overlay(
-                            Text("松手附带文件")
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(.ultraThinMaterial))
-                        )
-                }
-            }
 
             if bridge.aggregatePetState != .idle && !controller.isDragging {
                 let status: SessionStatus = {
@@ -570,9 +651,11 @@ private struct ContextMenuButton: View {
 // MARK: - Glassmorphic 2-Button Mini Pill ([ Quick Chat | Activity ])
 
 private struct MiniControlPillView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: PetOverlayController
     @ObservedObject var bridge: DshBridge
     var useLiveBlur: Bool = true
+    @State private var isActivityHovered = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -604,18 +687,24 @@ private struct MiniControlPillView: View {
                     }
                 }
                 .frame(width: 44, height: 36)
+                .background(
+                    Capsule()
+                        .fill(controller.isActivityStackOpen ? Color.accentColor.opacity(0.14) : (isActivityHovered ? Color.primary.opacity(0.06) : Color.clear))
+                        .padding(3)
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(controller.isActivityStackOpen ? "收起活动通知" : "展开活动通知")
+            .onHover { isActivityHovered = $0 }
         }
         .padding(.horizontal, 6)
         .frame(height: 40)
         .background(
             ZStack {
                 Capsule()
-                    .fill(Color(nsColor: .windowBackgroundColor).opacity(useLiveBlur ? max(0.01, controller.settings.glassTintOpacity) : min(0.85, controller.settings.glassTintOpacity + 0.45)))
-                    .shadow(color: .black.opacity(0.11), radius: 12, x: 0, y: 5)
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(useLiveBlur ? 0.005 : min(0.85, controller.settings.glassTintOpacity + 0.45)))
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.11), radius: 12, x: 0, y: 5)
                 if useLiveBlur {
                     GlassSurface(
                         material: .hudWindow,
@@ -628,7 +717,11 @@ private struct MiniControlPillView: View {
         )
         .overlay(
             Capsule().stroke(
-                LinearGradient(colors: [.white.opacity(0.75), .white.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                LinearGradient(
+                    colors: [.white.opacity(colorScheme == .dark ? 0.24 : 0.72), .white.opacity(colorScheme == .dark ? 0.08 : 0.24)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
                 lineWidth: 1
             )
         )
@@ -683,6 +776,7 @@ private struct PillIconButton: View {
 private struct QuickChatBarView: View {
     @ObservedObject var controller: PetOverlayController
     @FocusState private var isFocused: Bool
+    @State private var isLocalDropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -692,13 +786,19 @@ private struct QuickChatBarView: View {
                         ForEach(controller.quickChatAttachments) { item in
                             HStack(spacing: 4) {
                                 Image(systemName: item.isImage ? "photo" : "doc").font(.system(size: 10))
-                                Text(item.displayName).font(.system(size: 11)).lineLimit(1)
+                                Text(item.displayName)
+                                    .font(.system(size: 11))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: 180, alignment: .leading)
                                 Button {
                                     controller.quickChatAttachments.removeAll(where: { $0.id == item.id })
+                                    controller.quickChatError = nil
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .help("移除附件")
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -712,10 +812,21 @@ private struct QuickChatBarView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .lineLimit(1...4)
+                .disabled(controller.quickChatSending)
                 .focused($isFocused)
-                .onSubmit { controller.submitQuickChat() }
+                .onSubmit {
+                    if !controller.quickChatSending {
+                        controller.submitQuickChat()
+                    }
+                }
                 .onExitCommand { controller.closeQuickChat() }
+                .onChange(of: controller.quickChatDraft) { _, _ in
+                    if controller.quickChatError != nil { controller.quickChatError = nil }
+                }
 
+            if let notice = controller.quickChatNotice {
+                Text(notice).font(.system(size: 11)).foregroundStyle(Color(red: 0.14, green: 0.68, blue: 0.38))
+            }
             if let err = controller.quickChatError {
                 Text(err).font(.system(size: 11)).foregroundStyle(.red)
             }
@@ -725,12 +836,14 @@ private struct QuickChatBarView: View {
                     Image(systemName: "camera.viewfinder").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
+                .disabled(controller.quickChatSending)
                 .help("截取屏幕区域附带到对话 (Appshot)")
 
                 Button { controller.pickAttachmentFilesForQuickChat() } label: {
                     Image(systemName: "paperclip").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
+                .disabled(controller.quickChatSending)
                 .help("附加本地文件")
 
                 Spacer()
@@ -739,6 +852,7 @@ private struct QuickChatBarView: View {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
+                .help("关闭")
 
                 Button { controller.submitQuickChat() } label: {
                     if controller.quickChatSending {
@@ -751,12 +865,34 @@ private struct QuickChatBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend || controller.quickChatSending)
+                .help("发送")
             }
         }
         .padding(12)
         .frame(width: 344)
         .background(LiquidGlassCardBackground(cornerRadius: 18, tintOpacity: controller.settings.glassTintOpacity, useLiveBlur: !controller.isLowPowerMode))
+        .overlay {
+            if isLocalDropTargeted {
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .onDrop(of: [UTType.fileURL], isTargeted: $isLocalDropTargeted) { providers in
+            let hasFile = providers.contains { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+            guard hasFile else { return false }
+            FileDropLoader.loadFileURLs(from: providers) { urls in
+                guard !urls.isEmpty else { return }
+                Task { @MainActor in
+                    controller.attachDroppedFileURLs(urls)
+                }
+            }
+            return true
+        }
         .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
+        }
+        .onChange(of: controller.quickChatFocusToken) { _, _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isFocused = true }
         }
     }
@@ -772,15 +908,17 @@ private struct QuickChatBarView: View {
 private struct ActivityStackView: View {
     @ObservedObject var controller: PetOverlayController
     @ObservedObject var bridge: DshBridge
+    let maxHeight: CGFloat
 
-    init(controller: PetOverlayController) {
+    init(controller: PetOverlayController, maxHeight: CGFloat) {
         self.controller = controller
         self.bridge = controller.bridge
+        self.maxHeight = maxHeight
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 4) {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(bridge.isConnectedToPlugin ? Color(red: 0.26, green: 0.48, blue: 1.0) : Color.orange)
@@ -788,6 +926,7 @@ private struct ActivityStackView: View {
                     Text("DeepSeek Harness 活动")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 if bridge.isConnectedToPlugin {
@@ -797,19 +936,30 @@ private struct ActivityStackView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(Color(red: 0.22, green: 0.56, blue: 1.0).opacity(0.12)))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 Button {
                     Task { await bridge.refreshStateFromPlugin() }
                 } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("刷新会话")
 
                 Button { controller.toggleActivityStack() } label: {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("关闭")
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
@@ -819,30 +969,31 @@ private struct ActivityStackView: View {
                 VStack(spacing: 4) {
                     Text("暂无活跃任务")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("点击左下角图标或按 ⌥⇧Space 随时发起新任务")
+                        .foregroundStyle(.primary)
+                    Text("点击快捷对话图标或按 ⌥⇧Space 随时发起新任务")
                         .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)
             } else {
-                let totalCards = bridge.pendingApprovals.count + bridge.sessions.count
-                let listContent = VStack(spacing: 6) {
-                    ForEach(bridge.pendingApprovals) { req in
-                        ApprovalReviewCard(request: req, controller: controller)
+                let scrollMaxHeight = max(100, min(268, maxHeight - 40))
+                TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                    let listContent = VStack(spacing: 6) {
+                        ForEach(bridge.pendingApprovals) { req in
+                            ApprovalReviewCard(request: req, controller: controller)
+                        }
+                        ForEach(bridge.sessions) { item in
+                            ActivityCardRow(item: item, controller: controller, referenceDate: timeline.date)
+                        }
                     }
-                    ForEach(bridge.sessions) { item in
-                        ActivityCardRow(item: item, controller: controller)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
 
-                if totalCards <= 4 {
-                    listContent
-                } else {
-                    ScrollView { listContent }.frame(height: 268)
+                    ViewThatFits(in: .vertical) {
+                        listContent.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { listContent }.frame(height: scrollMaxHeight)
+                    }
                 }
             }
         }
@@ -852,9 +1003,33 @@ private struct ActivityStackView: View {
 }
 
 private struct ActivityCardRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     let item: SessionActivity
     let controller: PetOverlayController
+    let referenceDate: Date
     @State private var isHovered = false
+
+    private var statusForeground: Color {
+        if colorScheme == .light && item.status == .waiting {
+            return Color(red: 0.78, green: 0.44, blue: 0.02)
+        }
+        if colorScheme == .light && item.status == .review {
+            return Color(red: 0.08, green: 0.56, blue: 0.30)
+        }
+        return item.status.color
+    }
+
+    private var formattedRelativeTime: String {
+        let raw = referenceDate.timeIntervalSince(item.updatedAt)
+        guard raw.isFinite else { return "刚刚" }
+        let clamped = min(max(0.0, raw), Double(Int.max / 2))
+        let delta = Int(clamped)
+        if delta < 10 { return "刚刚" }
+        if delta < 60 { return "\(delta)秒前" }
+        if delta < 3600 { return "\(delta / 60)分钟前" }
+        if delta < 86400 { return "\(delta / 3600)小时前" }
+        return "\(delta / 86400)天前"
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 6) {
@@ -869,7 +1044,9 @@ private struct ActivityCardRow: View {
                         Spacer(minLength: 4)
                         Text(item.status.badgeTitleZH)
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(item.status.color)
+                            .foregroundStyle(statusForeground)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(item.status.color.opacity(0.14)))
@@ -877,7 +1054,11 @@ private struct ActivityCardRow: View {
                     HStack(spacing: 4) {
                         Text(item.subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(item.relativeTimeText).font(.system(size: 10)).foregroundStyle(.tertiary)
+                        Text(formattedRelativeTime)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -885,18 +1066,19 @@ private struct ActivityCardRow: View {
             }
             .buttonStyle(.plain)
 
-            if isHovered {
-                Button {
-                    controller.bridge.toggleMuteSession(id: item.id)
-                } label: {
-                    Image(systemName: item.isMuted ? "bell.slash" : "bell")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.plain)
-                .help(item.isMuted ? "取消静音" : "静音此会话")
+            Button {
+                controller.bridge.toggleMuteSession(id: item.id)
+            } label: {
+                Image(systemName: item.isMuted ? "bell.slash" : "bell")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(item.isMuted ? .orange : .secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .opacity(item.isMuted || isHovered ? 1.0 : 0.0)
+            .allowsHitTesting(item.isMuted || isHovered)
+            .help(item.isMuted ? "取消静音" : "静音此会话")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -908,16 +1090,30 @@ private struct ActivityCardRow: View {
 // MARK: - Approval Review Card (Direct Cordis approval/request Resolution!)
 
 private struct ApprovalReviewCard: View {
+    @Environment(\.colorScheme) private var colorScheme
     let request: PendingApprovalRequest
     let controller: PetOverlayController
+
+    private var amberAccent: Color {
+        colorScheme == .light ? Color(red: 0.78, green: 0.44, blue: 0.02) : .orange
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.shield.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(.orange)
-                Text(request.actionBadgeZH).font(.system(size: 11, weight: .bold)).foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(amberAccent)
+                Text(request.actionBadgeZH)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(amberAccent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 4)
-                Text(request.conversationTitle).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                Text(request.conversationTitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Text(request.detail)

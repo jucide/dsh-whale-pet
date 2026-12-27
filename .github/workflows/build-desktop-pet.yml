@@ -21,9 +21,13 @@ concurrency:
 
 jobs:
   test-node:
-    name: Node Tests & Static Verification
-    runs-on: ubuntu-latest
+    name: Node Tests & Static Verification (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,7 +43,14 @@ jobs:
           python-version: '3.12'
 
       - name: Sync desktop sprites and icons
-        run: python3 scripts/sync_desktop_assets.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+            python3 scripts/sync_desktop_assets.py
+          else
+            python scripts/sync_desktop_assets.py
+          fi
 
       - name: Run desktop core logic tests
         run: node scripts/test_desktop_core.mjs
@@ -51,7 +62,34 @@ jobs:
         run: node scripts/test_suite.mjs
 
       - name: Run Tauri cross-file static verifier
-        run: python3 scripts/verify_tauri_static.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+            python3 scripts/verify_tauri_static.py
+          else
+            python scripts/verify_tauri_static.py
+          fi
+
+  test-macos:
+    name: macOS Swift 6 Build & Codesign Verification
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build native Swift 6 WhalePet.app
+        run: bash native/build_native.sh
+
+      - name: Verify strict codesign and Info.plist version
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict native/dist/WhalePet.app
+          PKG_VER="$(node -p "require('./package.json').version")"
+          PLIST_VER="$(plutil -extract CFBundleShortVersionString raw native/dist/WhalePet.app/Contents/Info.plist)"
+          echo "macOS Info.plist version: ${PLIST_VER} (expected ${PKG_VER})"
+          test "${PLIST_VER}" = "${PKG_VER}"
 
   build-desktop:
     name: Build (${{ matrix.asset }})
@@ -64,10 +102,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            expected_machine: '0x8664'
             asset: whale-pet-win32-x64.exe
             bin_name: whale-pet.exe
             optional: false
           - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            expected_machine: '0xaa64'
             asset: whale-pet-win32-arm64.exe
             bin_name: whale-pet.exe
             optional: true
@@ -82,6 +124,8 @@ jobs:
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -99,26 +143,44 @@ jobs:
           fi
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+        run: cargo test --target ${{ matrix.target }} --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Build release binary
-        run: cargo build --release --manifest-path desktop/src-tauri/Cargo.toml
+        run: cargo build --release --target ${{ matrix.target }} --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Stage and verify release artifact
+      - name: Stage and verify release artifact (size + PE COFF Machine header)
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_MACHINE: ${{ matrix.expected_machine }}
           BIN_NAME: ${{ matrix.bin_name }}
           ASSET_NAME: ${{ matrix.asset }}
         run: |
           set -euo pipefail
           mkdir -p dist-out
-          SRC="desktop/src-tauri/target/release/${BIN_NAME}"
+          SRC="desktop/src-tauri/target/${TARGET}/release/${BIN_NAME}"
           DST="dist-out/${ASSET_NAME}"
           test -f "${SRC}"
           cp "${SRC}" "${DST}"
           SIZE="$(wc -c < "${DST}" | tr -d '[:space:]')"
           echo "Built ${DST}: ${SIZE} bytes"
           test "${SIZE}" -gt 1048576
+          PY="python3"
+          if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys" >/dev/null 2>&1; then
+            PY="python"
+          fi
+          "${PY}" -c "
+          import os, struct, sys
+          path = sys.argv[1]
+          expected = int(sys.argv[2], 16)
+          data = open(path, 'rb').read(4096)
+          assert data[:2] == b'MZ', 'Missing MZ header'
+          pe_off = struct.unpack_from('<I', data, 0x3C)[0]
+          assert data[pe_off:pe_off+4] == b'PE\x00\x00', 'Missing PE signature'
+          machine = struct.unpack_from('<H', data, pe_off + 4)[0]
+          print(f'PE COFF Machine: 0x{machine:04x} (expected 0x{expected:04x})')
+          assert machine == expected, f'Architecture mismatch: 0x{machine:04x} != 0x{expected:04x}'
+          " "${DST}" "${EXPECTED_MACHINE}"
           ls -lh dist-out/
 
       - name: Upload built binary artifact
@@ -131,7 +193,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-desktop
+    needs: [build-desktop, test-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -155,11 +217,13 @@ jobs:
           PKG_VER="$(node -p "require('./package.json').version")"
           TAURI_VER="$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")"
           CARGO_VER="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('desktop/src-tauri/Cargo.toml').read_text(encoding='utf-8'))['package']['version'])")"
+          PLIST_VER="$(python3 -c "import plistlib, pathlib; print(plistlib.load(pathlib.Path('native/dist/WhalePet.app/Contents/Info.plist').open('rb'))['CFBundleShortVersionString'])")"
           EXPECTED_TAG="v${PKG_VER}"
-          echo "Tag: ${GITHUB_REF_NAME} | package.json: ${PKG_VER} | Cargo.toml: ${CARGO_VER} | tauri.conf.json: ${TAURI_VER}"
+          echo "Tag: ${GITHUB_REF_NAME} | package.json: ${PKG_VER} | Cargo.toml: ${CARGO_VER} | tauri.conf.json: ${TAURI_VER} | Info.plist: ${PLIST_VER}"
           test "${GITHUB_REF_NAME}" = "${EXPECTED_TAG}"
           test "${CARGO_VER}" = "${PKG_VER}"
           test "${TAURI_VER}" = "${PKG_VER}"
+          test "${PLIST_VER}" = "${PKG_VER}"
 
       - name: Download built desktop artifacts
         uses: actions/download-artifact@v4
@@ -168,7 +232,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and verify against pre-pinned checksums
         shell: bash
         run: |
           set -euo pipefail
@@ -178,6 +242,20 @@ jobs:
           ls -lh
           echo "=== SHA256SUMS.txt ==="
           cat SHA256SUMS.txt
+          python3 -c "
+          import json, pathlib
+          pkg_ver = json.loads(pathlib.Path('../package.json').read_text(encoding='utf-8'))['version']
+          pinned = json.loads(pathlib.Path('../lib/release-checksums.json').read_text(encoding='utf-8')).get('releases', {}).get(pkg_ver, {})
+          built = {}
+          for line in pathlib.Path('SHA256SUMS.txt').read_text(encoding='utf-8').splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+              built[parts[1].lstrip('*')] = parts[0].lower()
+          for asset, digest in built.items():
+            if asset in pinned and pinned[asset].lower() != digest:
+              raise SystemExit(f'Pinned checksum conflict for {pkg_ver}/{asset}: pinned={pinned[asset]} != built={digest}. Bump version before tagging a new release!')
+          print(f'Checksum compatibility verified for v{pkg_ver} ({len(built)} asset(s))')
+          "
 
       - name: Upload binaries and checksums to GitHub Release
         uses: softprops/action-gh-release@v2

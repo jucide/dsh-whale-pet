@@ -23,13 +23,14 @@ import {
   computeQuadrantFlip,
   computeDragVelocity,
   stepThrowPhysics,
+  stashedOriginPhysical,
   checkEdgeStashPhysical,
   unstashTargetPhysical,
   defaultSpawnOriginPhysical,
   clampOriginPhysical,
   findMonitorForPoint,
 } from './physics.js';
-import { playStatusSound, playPopSound } from './sound-synth.js';
+import { warmUpAudioOnGesture, playStatusSound, playPopSound } from './sound-synth.js';
 import { spriteCache } from './sprite-renderer.js';
 
 const tauriGlobal = typeof window !== 'undefined' ? window.__TAURI__ || null : null;
@@ -44,26 +45,68 @@ const listen = (event, handler) =>
 
 spriteCache.setInvoke(invoke);
 
+const APPROVAL_SEEN_TTL_MS = 10 * 60 * 1000;
+const MAX_SEEN_APPROVAL_IDS = 128;
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 const ICON_PATHS = {
-  chevronUp: '<polyline points="6 15 12 9 18 15" />',
-  chevronDown: '<polyline points="6 9 12 15 18 9" />',
-  shield:
-    '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />',
-  check: '<polyline points="20 6 9 17 4 12" />',
-  cross: '<line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />',
-  external:
-    '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" />',
-  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" /><path d="M13.73 21a2 2 0 0 1-3.46 0" />',
-  bellSlash:
-    '<path d="M13.73 21a2 2 0 0 1-3.46 0" /><path d="M18.63 13A17.89 17.89 0 0 1 18 8" /><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" /><path d="M18 8a6 6 0 0 0-9.33-5" /><line x1="1" y1="1" x2="23" y2="23" />',
-  photo:
-    '<rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />',
-  doc: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" />',
-  sendArrow: '<line x1="12" y1="19" x2="12" y2="5" /><polyline points="6 11 12 5 18 11" />',
+  chevronUp: [['polyline', { points: '6 15 12 9 18 15' }]],
+  chevronDown: [['polyline', { points: '6 9 12 15 18 9' }]],
+  shield: [
+    ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z' }],
+    ['line', { x1: '12', y1: '8', x2: '12', y2: '12' }],
+    ['line', { x1: '12', y1: '16', x2: '12.01', y2: '16' }],
+  ],
+  check: [['polyline', { points: '20 6 9 17 4 12' }]],
+  cross: [
+    ['line', { x1: '18', y1: '6', x2: '6', y2: '18' }],
+    ['line', { x1: '6', y1: '6', x2: '18', y2: '18' }],
+  ],
+  external: [
+    ['path', { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' }],
+    ['polyline', { points: '15 3 21 3 21 9' }],
+    ['line', { x1: '10', y1: '14', x2: '21', y2: '3' }],
+  ],
+  bell: [
+    ['path', { d: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9' }],
+    ['path', { d: 'M13.73 21a2 2 0 0 1-3.46 0' }],
+  ],
+  bellSlash: [
+    ['path', { d: 'M13.73 21a2 2 0 0 1-3.46 0' }],
+    ['path', { d: 'M18.63 13A17.89 17.89 0 0 1 18 8' }],
+    ['path', { d: 'M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14' }],
+    ['path', { d: 'M18 8a6 6 0 0 0-9.33-5' }],
+    ['line', { x1: '1', y1: '1', x2: '23', y2: '23' }],
+  ],
+  photo: [
+    ['rect', { x: '3', y: '3', width: '18', height: '18', rx: '2' }],
+    ['circle', { cx: '8.5', cy: '8.5', r: '1.5' }],
+    ['polyline', { points: '21 15 16 10 5 21' }],
+  ],
+  doc: [
+    ['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }],
+    ['polyline', { points: '14 2 14 8 20 8' }],
+  ],
+  sendArrow: [
+    ['line', { x1: '12', y1: '19', x2: '12', y2: '5' }],
+    ['polyline', { points: '6 11 12 5 18 11' }],
+  ],
 };
 
-function makeSvg(pathMarkup, size = 12, strokeWidth = 2.1) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+function setSvgShapes(svg, shapes) {
+  svg.replaceChildren();
+  for (const [tag, attrs] of shapes) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, v);
+    }
+    svg.appendChild(node);
+  }
+}
+
+function makeSvg(shapes, size = 12, strokeWidth = 2.1) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('width', String(size));
   svg.setAttribute('height', String(size));
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -72,8 +115,15 @@ function makeSvg(pathMarkup, size = 12, strokeWidth = 2.1) {
   svg.setAttribute('stroke-width', String(strokeWidth));
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
-  svg.innerHTML = pathMarkup;
+  setSvgShapes(svg, shapes);
   return svg;
+}
+
+function colorWithAlpha(color, alpha) {
+  if (typeof color === 'string' && color.startsWith('rgb(') && color.endsWith(')')) {
+    return `${color.slice(0, -1).replace('rgb(', 'rgba(')}, ${alpha})`;
+  }
+  return color;
 }
 
 const el = {
@@ -132,6 +182,8 @@ const state = {
   },
   shortcutLabel: 'Alt+Shift+Space',
   isVisible: true,
+  powerPaused: false,
+  lowPowerMode: false,
   monitorsInfo: null,
   currentScaleFactor: 1,
   winPosPhys: { x: 0, y: 0 },
@@ -152,8 +204,10 @@ const state = {
   quickChatFeedbackKind: 'error',
   quickChatFallbackTimer: null,
   lastWokenFromHiddenAt: 0,
+  lastCompositionEndAt: 0,
 
-  seenApprovalIds: new Set(),
+  seenApprovalIds: new Map(),
+  resolvingApprovalIds: new Set(),
 
   activeOverrideState: null,
   overrideTimer: null,
@@ -163,12 +217,26 @@ const state = {
   directionalHeading: null,
   lastHeadingSwitchSec: 0,
   currentGazeCell: null,
+  lastCursorPhys: null,
+  lastEffectiveAnimState: 'idle',
+  lastDirectionalHeading: null,
 
   frameTimer: null,
   frameSeq: [],
   frameIndex: 0,
   currentLoopKey: '',
   renderToken: 0,
+  lastDrawnSpriteKey: '',
+  dprMql: null,
+  dprListener: null,
+
+  lastGlassTintOpacity: null,
+  lastMascotSizeKey: '',
+  lastStatusDotKey: 'hidden',
+  lastPillChevronDir: 'up',
+  lastQcSendBtnSending: false,
+  lastQuickChatInputHeightDraft: null,
+  wasQuickChatOpen: false,
 
   dragPointerId: null,
   dragTargetEl: null,
@@ -179,6 +247,7 @@ const state = {
   lastPrimaryTapAt: 0,
   lastPrimaryTapTarget: null,
   lastPrimaryTapClient: { x: 0, y: 0 },
+  petDoubleClickRevert: null,
   dragStartLocalX: 0,
   dragStartPointerClient: { x: 0, y: 0 },
   dragOrigin: null,
@@ -198,10 +267,23 @@ const state = {
   relativeTimeTimer: null,
   isPickingFiles: false,
   isCapturingAppshot: false,
+  suppressOutsideClickUntil: 0,
 };
 
 function currentPet() {
   return state.pets.find((p) => p.id === state.settings.selectedPetId) || state.pets[0] || BUILT_IN_PETS[0];
+}
+
+function currentDpr() {
+  return typeof window !== 'undefined' &&
+    Number.isFinite(window.devicePixelRatio) &&
+    window.devicePixelRatio > 0
+    ? window.devicePixelRatio
+    : 1;
+}
+
+function isPowerPaused() {
+  return Boolean((typeof document !== 'undefined' && document.hidden) || state.powerPaused);
 }
 
 function activeMonitor() {
@@ -301,9 +383,13 @@ function clampToCurrentMonitor() {
   if (!mon) return;
   updateQuadrantLayout();
   const clamped = clampOriginPhysical(state.winPosPhys, mon, state.settings, state.expandsUpward);
-  state.winPosPhys = { x: Math.round(clamped.x), y: Math.round(clamped.y) };
-  if (state.capabilities.absolutePosition) {
-    invoke('set_window_position', { x: state.winPosPhys.x, y: state.winPosPhys.y }).catch(() => {});
+  const rx = Math.round(clamped.x);
+  const ry = Math.round(clamped.y);
+  const prevX = Math.round(state.winPosPhys.x);
+  const prevY = Math.round(state.winPosPhys.y);
+  state.winPosPhys = { x: rx, y: ry };
+  if ((rx !== prevX || ry !== prevY) && state.capabilities.absolutePosition) {
+    invoke('set_window_position', { x: rx, y: ry }).catch(() => {});
   }
 }
 
@@ -339,14 +425,14 @@ async function restoreInitialPlacement() {
   state.winPosPhys = origin;
   updateQuadrantLayout();
   if (state.settings.stashedEdge && !state.settings.pureMiniMode) {
-    const boundsAnchor = mascotRectInCanvas(state.settings, state.expandsUpward);
-    const full = mon.full;
-    const x =
-      state.settings.stashedEdge === 'left'
-        ? full.x - boundsAnchor.left * scale - boundsAnchor.width * 0.48 * scale
-        : full.x + full.width - (boundsAnchor.left + boundsAnchor.width) * scale + boundsAnchor.width * 0.48 * scale;
-    const clamped = clampOriginPhysical({ x, y: state.winPosPhys.y }, mon, state.settings, state.expandsUpward);
-    await applyWindowPosition(x, clamped.y);
+    const pos = stashedOriginPhysical(
+      state.winPosPhys,
+      state.settings.stashedEdge,
+      mon,
+      state.settings,
+      state.expandsUpward,
+    );
+    await applyWindowPosition(pos.x, pos.y);
   } else {
     const clamped = clampOriginPhysical(state.winPosPhys, mon, state.settings, state.expandsUpward);
     await applyWindowPosition(clamped.x, clamped.y);
@@ -359,38 +445,101 @@ function unstashFromEdge() {
   cancelMotionAnimations();
   state.settings.stashedEdge = null;
   state.isContextMenuOpen = false;
+  // Persist cleared stashedEdge immediately so concurrent updates cannot re-stash.
+  scheduleSaveSettings(true);
+
   const mon = activeMonitor();
   if (mon && state.capabilities.absolutePosition) {
     const target = unstashTargetPhysical(state.winPosPhys, edge, mon, state.settings, state.expandsUpward);
     const startX = state.winPosPhys.x;
     const startY = state.winPosPhys.y;
+    const targetX = Math.round(target.x);
+    const targetY = Math.round(target.y);
+    let lastSentX = Math.round(startX);
+    let lastSentY = Math.round(startY);
     const t0 = performance.now();
     const duration = 220;
 
     const tick = (now) => {
       const p = Math.min(1, (now - t0) / duration);
       const eased = 1 - Math.pow(1 - p, 3);
-      const nx = startX + (target.x - startX) * eased;
-      const ny = startY + (target.y - startY) * eased;
-      applyWindowPosition(nx, ny);
+      const rx = Math.round(startX + (target.x - startX) * eased);
+      const ry = Math.round(startY + (target.y - startY) * eased);
+      if (rx !== lastSentX || ry !== lastSentY) {
+        lastSentX = rx;
+        lastSentY = ry;
+        applyWindowPosition(rx, ry);
+      }
       if (p < 1) {
         state.unstashRafId = requestAnimationFrame(tick);
       } else {
         state.unstashRafId = null;
+        if (targetX !== lastSentX || targetY !== lastSentY) {
+          applyWindowPosition(targetX, targetY);
+        }
         persistCurrentDisplayPosition();
         scheduleSaveSettings(true);
         scheduleInteractiveRectsReport();
       }
     };
     state.unstashRafId = requestAnimationFrame(tick);
-  } else {
-    scheduleSaveSettings(true);
   }
   renderAll();
   triggerTransientAnimation('waving', 1100);
 }
 
-// --- Animation Engine ---
+// --- Animation Engine & Gaze Evaluation ---
+
+function evaluateGazeAt(screenX, screenY, winX, winY, scale) {
+  const eff = effectiveAnimationState();
+  const pet = currentPet();
+  const supportsGaze = pet.spriteVersionNumber === 2 || pet.spriteVersionNumber === 3;
+  if (
+    state.isVisible &&
+    !isPowerPaused() &&
+    !state.lowPowerMode &&
+    state.settings.gazeTrackingEnabled &&
+    !state.settings.pureMiniMode &&
+    !state.settings.stashedEdge &&
+    !state.isDragging &&
+    state.directionalHeading === null &&
+    eff === 'idle' &&
+    supportsGaze &&
+    Number.isFinite(screenX) &&
+    Number.isFinite(screenY) &&
+    Number.isFinite(winX) &&
+    Number.isFinite(winY) &&
+    Number.isFinite(scale) &&
+    scale > 0
+  ) {
+    const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
+    const centerPhys = {
+      x: winX + (anchor.left + anchor.width / 2) * scale,
+      y: winY + (anchor.top + anchor.height / 2) * scale,
+    };
+    return gazeCellYDown(centerPhys, { x: screenX, y: screenY }, scale, pet.spriteVersionNumber);
+  }
+  return null;
+}
+
+function reevaluateGazeFromLastCursor() {
+  if (!state.lastCursorPhys) return false;
+  const nextGaze = evaluateGazeAt(
+    state.lastCursorPhys.x,
+    state.lastCursorPhys.y,
+    state.winPosPhys.x,
+    state.winPosPhys.y,
+    state.currentScaleFactor,
+  );
+  const prevGaze = state.currentGazeCell;
+  const changed =
+    (prevGaze === null) !== (nextGaze === null) ||
+    (prevGaze && nextGaze && (prevGaze.row !== nextGaze.row || prevGaze.col !== nextGaze.col));
+  if (changed) {
+    state.currentGazeCell = nextGaze;
+  }
+  return changed;
+}
 
 function resetCelebrationWindow(aggState) {
   state.lastCelebrationState = aggState;
@@ -438,6 +587,8 @@ function effectiveAnimationState() {
 function shouldGentleFloat() {
   return (
     state.isVisible &&
+    !isPowerPaused() &&
+    !state.lowPowerMode &&
     !state.settings.pureMiniMode &&
     !state.settings.stashedEdge &&
     state.settings.gentleFloatEnabled &&
@@ -455,15 +606,26 @@ function stopFrameTimer() {
 }
 
 async function drawSpriteFrame(pet, row, col, token) {
+  if (!pet) return;
+  const dpr = currentDpr();
+  const frameKey = `${pet.id}|${pet.spriteVersionNumber}|${row}:${col}|${state.settings.mascotWidthPx}|${dpr}`;
+  if (frameKey === state.lastDrawnSpriteKey) return;
+
   const cached = spriteCache.getCachedCell(pet, row, col);
   if (cached) {
     spriteCache.drawCellToCanvas(el.spriteCanvas, cached);
+    if (el.spriteCanvas.clientWidth > 0) {
+      state.lastDrawnSpriteKey = frameKey;
+    }
     return;
   }
   try {
     const cell = await spriteCache.getCell(pet, row, col);
     if (token === state.renderToken && cell) {
       spriteCache.drawCellToCanvas(el.spriteCanvas, cell);
+      if (el.spriteCanvas.clientWidth > 0) {
+        state.lastDrawnSpriteKey = frameKey;
+      }
     }
   } catch {
     // Missing sprite is non-fatal in preview/headless environments.
@@ -491,36 +653,69 @@ function triggerTransientAnimation(animState, durationMs) {
 
 function scheduleNextFrame() {
   stopFrameTimer();
-  if (!state.isVisible || state.settings.pureMiniMode || state.frameSeq.length === 0) return;
+  if (
+    !state.isVisible ||
+    state.settings.pureMiniMode ||
+    isPowerPaused() ||
+    state.frameSeq.length === 0
+  ) {
+    return;
+  }
   const eff = effectiveAnimationState();
   if (state.currentGazeCell && eff === 'idle' && state.directionalHeading === null) return;
+  if (
+    (state.settings.stashedEdge || state.lowPowerMode) &&
+    eff === 'idle' &&
+    state.directionalHeading === null
+  ) {
+    return;
+  }
 
   const pet = currentPet();
   const spec = state.frameSeq[state.frameIndex % state.frameSeq.length];
   const token = ++state.renderToken;
   drawSpriteFrame(pet, spec.row, spec.col, token);
 
+  const delayMs = state.lowPowerMode ? Math.round(spec.durationMs * 1.8) : spec.durationMs;
   state.frameTimer = setTimeout(() => {
     state.frameTimer = null;
-    if (state.frameSeq.length === 0) return;
+    if (state.frameSeq.length === 0 || isPowerPaused()) return;
     state.frameIndex = (state.frameIndex + 1) % state.frameSeq.length;
     scheduleNextFrame();
-  }, spec.durationMs);
+  }, delayMs);
 }
 
 function refreshAnimationLoop(force = false) {
   el.petCanvasWrap.classList.toggle('floating', shouldGentleFloat());
 
-  if (!state.isVisible || state.settings.pureMiniMode) {
+  if (!state.isVisible || state.settings.pureMiniMode || isPowerPaused()) {
     stopFrameTimer();
     return;
   }
   const pet = currentPet();
   const eff = effectiveAnimationState();
+  const prevEff = state.lastEffectiveAnimState;
+  const prevDir = state.lastDirectionalHeading;
+  state.lastEffectiveAnimState = eff;
+  state.lastDirectionalHeading = state.directionalHeading;
 
-  if (state.settings.stashedEdge && state.directionalHeading === null && eff === 'idle') {
+  if (
+    eff === 'idle' &&
+    state.directionalHeading === null &&
+    (prevEff !== 'idle' || prevDir !== null) &&
+    state.lastCursorPhys
+  ) {
+    reevaluateGazeFromLastCursor();
+  }
+
+  if (
+    (state.settings.stashedEdge || state.lowPowerMode) &&
+    state.directionalHeading === null &&
+    eff === 'idle'
+  ) {
     stopFrameTimer();
     state.currentGazeCell = null;
+    state.currentLoopKey = `${pet.id}|static:idle`;
     const token = ++state.renderToken;
     drawSpriteFrame(pet, 0, 0, token);
     return;
@@ -530,11 +725,11 @@ function refreshAnimationLoop(force = false) {
   let seq;
   if (state.directionalHeading !== null) {
     state.currentGazeCell = null;
-    key = `${pet.id}|dir:${state.directionalHeading}`;
+    key = `${pet.id}|dir:${state.directionalHeading}|lpm:${state.lowPowerMode ? 1 : 0}`;
     seq = directionalFrames(state.directionalHeading, pet.spriteVersionNumber);
   } else {
     if (eff !== 'idle') state.currentGazeCell = null;
-    key = `${pet.id}|state:${eff}`;
+    key = `${pet.id}|state:${eff}|lpm:${state.lowPowerMode ? 1 : 0}`;
     seq = framesForState(eff, pet.spriteVersionNumber);
   }
 
@@ -554,24 +749,129 @@ function refreshAnimationLoop(force = false) {
   scheduleNextFrame();
 }
 
-// --- Rendering ---
+function watchDevicePixelRatio() {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+  const register = () => {
+    if (state.dprMql && state.dprListener) {
+      try {
+        state.dprMql.removeEventListener('change', state.dprListener);
+      } catch {
+        // Ignore older WebView listener cleanup issues.
+      }
+    }
+    const dpr = currentDpr();
+    const mql = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    const onChange = () => {
+      state.lastDrawnSpriteKey = '';
+      register();
+      if (state.isVisible && !state.settings.pureMiniMode) {
+        refreshAnimationLoop(true);
+      }
+    };
+    state.dprMql = mql;
+    state.dprListener = onChange;
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange, { once: true });
+    }
+  };
+  register();
+}
+
+// --- Keyed DOM Reconciliation & Rendering ---
+
+function reconcileChildren(container, items, getKey, createNode, updateNode) {
+  const existingByKey = new Map();
+  for (const child of Array.from(container.children)) {
+    const key = child.dataset.itemKey;
+    if (key) existingByKey.set(key, child);
+  }
+
+  const desiredNodes = [];
+  const keepKeys = new Set();
+  for (const item of items) {
+    const key = String(getKey(item));
+    if (keepKeys.has(key)) continue;
+    keepKeys.add(key);
+    let node = existingByKey.get(key);
+    if (!node) {
+      node = createNode(item);
+      node.dataset.itemKey = key;
+    }
+    updateNode(node, item);
+    desiredNodes.push(node);
+  }
+
+  for (const [key, node] of existingByKey.entries()) {
+    if (!keepKeys.has(key)) {
+      node.remove();
+    }
+  }
+
+  let cursor = container.firstElementChild;
+  for (const node of desiredNodes) {
+    if (node !== cursor) {
+      container.insertBefore(node, cursor);
+    } else {
+      cursor = cursor.nextElementSibling;
+    }
+  }
+}
 
 function applyGlassVariables() {
-  document.documentElement.style.setProperty('--glass-tint-opacity', String(state.settings.glassTintOpacity));
+  const nextVal = String(state.settings.glassTintOpacity);
+  if (nextVal === state.lastGlassTintOpacity) return;
+  state.lastGlassTintOpacity = nextVal;
+  document.documentElement.style.setProperty('--glass-tint-opacity', nextVal);
 }
 
 function renderStatusDot() {
   const agg = aggregatePetState(state.bridge.sessions, state.bridge.pendingApprovals);
-  if (agg !== 'idle' && !state.isDragging && !state.settings.pureMiniMode) {
+  const visible = agg !== 'idle' && !state.isDragging && !state.settings.pureMiniMode;
+  const key = visible ? agg : 'hidden';
+  if (key === state.lastStatusDotKey) return;
+  state.lastStatusDotKey = key;
+  if (visible) {
     const meta = STATUS_META[agg] || STATUS_META.idle;
     el.statusDot.style.background = meta.color;
+    el.statusDot.style.boxShadow = `0 0 8px ${colorWithAlpha(meta.color, 0.65)}`;
     el.statusDot.classList.remove('hidden');
   } else {
     el.statusDot.classList.add('hidden');
   }
 }
 
-function buildApprovalCardElement(req) {
+async function handleResolveApproval(id, decision) {
+  if (!id || state.resolvingApprovalIds.has(id)) return;
+  const shouldLock = decision === 'allow' || decision === 'deny';
+  if (shouldLock) {
+    state.resolvingApprovalIds.add(id);
+    renderApprovalBanner();
+    renderActivityStack();
+  }
+  try {
+    await invoke('resolve_approval', { id, decision });
+    if (decision === 'allow' && state.isVisible) {
+      triggerTransientAnimation('jumping', 700);
+    }
+  } catch {
+    if (shouldLock) {
+      state.resolvingApprovalIds.delete(id);
+      renderApprovalBanner();
+      renderActivityStack();
+    }
+  } finally {
+    if (shouldLock) {
+      setTimeout(() => {
+        if (state.resolvingApprovalIds.delete(id)) {
+          renderApprovalBanner();
+          renderActivityStack();
+        }
+      }, 4000);
+    }
+  }
+}
+
+function createApprovalCardElement() {
   const card = document.createElement('div');
   card.className = 'approval-card';
 
@@ -581,15 +881,12 @@ function buildApprovalCardElement(req) {
   shield.style.color = 'var(--orange)';
   const badge = document.createElement('span');
   badge.className = 'approval-badge';
-  badge.textContent = req.actionBadgeZH || `权限确认 · ${req.toolName || 'tool'}`;
   const conv = document.createElement('span');
   conv.className = 'approval-conv';
-  conv.textContent = req.conversationTitle || '';
   header.append(shield, badge, conv);
 
   const detail = document.createElement('div');
   detail.className = 'approval-detail';
-  detail.textContent = req.detail || req.summary || '';
 
   const actions = document.createElement('div');
   actions.className = 'approval-actions';
@@ -599,11 +896,9 @@ function buildApprovalCardElement(req) {
   allowBtn.className = 'approval-allow';
   allowBtn.append(makeSvg(ICON_PATHS.check, 10, 2.8));
   const allowText = document.createElement('span');
-  allowText.textContent = req.allowLabel || '允许本次';
   allowBtn.append(allowText);
   allowBtn.addEventListener('click', () => {
-    invoke('resolve_approval', { id: req.id, decision: 'allow' }).catch(() => {});
-    triggerTransientAnimation('jumping', 700);
+    void handleResolveApproval(card._reqId, 'allow');
   });
 
   const denyBtn = document.createElement('button');
@@ -611,10 +906,9 @@ function buildApprovalCardElement(req) {
   denyBtn.className = 'approval-deny';
   denyBtn.append(makeSvg(ICON_PATHS.cross, 10, 2.6));
   const denyText = document.createElement('span');
-  denyText.textContent = req.denyLabel || '拒绝';
   denyBtn.append(denyText);
   denyBtn.addEventListener('click', () => {
-    invoke('resolve_approval', { id: req.id, decision: 'deny' }).catch(() => {});
+    void handleResolveApproval(card._reqId, 'deny');
   });
 
   const openBtn = document.createElement('button');
@@ -624,21 +918,136 @@ function buildApprovalCardElement(req) {
   openBtn.setAttribute('aria-label', '在 DeepSeek Harness 主窗口查看');
   openBtn.append(makeSvg(ICON_PATHS.external, 12, 2.0));
   openBtn.addEventListener('click', () => {
-    invoke('resolve_approval', { id: req.id, decision: 'open' }).catch(() => {});
+    void handleResolveApproval(card._reqId, 'open');
   });
 
   actions.append(allowBtn, denyBtn, openBtn);
   card.append(header, detail, actions);
+  card._refs = { badge, conv, detail, allowBtn, allowText, denyBtn, denyText, openBtn };
   return card;
+}
+
+function updateApprovalCardElement(card, req) {
+  card._reqId = req.id;
+  const r = card._refs;
+  const badgeText = req.actionBadgeZH || `权限确认 · ${req.toolName || 'tool'}`;
+  if (r.badge.textContent !== badgeText) r.badge.textContent = badgeText;
+  const convText = req.conversationTitle || '';
+  if (r.conv.textContent !== convText) r.conv.textContent = convText;
+  const detailText = req.detail || req.summary || '';
+  if (r.detail.textContent !== detailText) r.detail.textContent = detailText;
+  const allowLabel = req.allowLabel || '允许本次';
+  if (r.allowText.textContent !== allowLabel) r.allowText.textContent = allowLabel;
+  const denyLabel = req.denyLabel || '拒绝';
+  if (r.denyText.textContent !== denyLabel) r.denyText.textContent = denyLabel;
+
+  const isResolving = state.resolvingApprovalIds.has(req.id);
+  if (r.allowBtn.disabled !== isResolving) r.allowBtn.disabled = isResolving;
+  if (r.denyBtn.disabled !== isResolving) r.denyBtn.disabled = isResolving;
+  if (r.openBtn.disabled !== isResolving) r.openBtn.disabled = isResolving;
 }
 
 function renderApprovalBanner() {
   const show = state.bridge.pendingApprovals.length > 0 && !state.isActivityStackOpen;
   el.approvalBanner.classList.toggle('hidden', !show);
-  el.approvalBanner.textContent = '';
-  if (!show) return;
-  for (const req of state.bridge.pendingApprovals) {
-    el.approvalBanner.append(buildApprovalCardElement(req));
+  if (!show) {
+    if (el.approvalBanner.childElementCount > 0) {
+      el.approvalBanner.textContent = '';
+    }
+    return;
+  }
+  reconcileChildren(
+    el.approvalBanner,
+    state.bridge.pendingApprovals,
+    (req) => `approval:${req.id}`,
+    createApprovalCardElement,
+    updateApprovalCardElement,
+  );
+}
+
+function createSessionRowElement() {
+  const row = document.createElement('div');
+  row.className = 'activity-row';
+
+  const mainBtn = document.createElement('button');
+  mainBtn.type = 'button';
+  mainBtn.className = 'activity-row-main';
+  mainBtn.addEventListener('click', () => {
+    state.isActivityStackOpen = false;
+    syncRelativeTimeTimer();
+    renderAll();
+    scheduleInteractiveRectsReport();
+    if (row._isWelcomeCard) {
+      invoke('dismiss_welcome_card').catch(() => {});
+    } else {
+      invoke('open_dsh', { conversationId: row._sessionId }).catch(() => {});
+    }
+  });
+
+  const top = document.createElement('div');
+  top.className = 'activity-row-top';
+  const dot = document.createElement('span');
+  dot.className = 'row-dot';
+  const title = document.createElement('span');
+  title.className = 'row-title';
+  const badge = document.createElement('span');
+  badge.className = 'row-badge';
+  top.append(dot, title, badge);
+
+  const bottom = document.createElement('div');
+  bottom.className = 'activity-row-bottom';
+  const subtitle = document.createElement('span');
+  subtitle.className = 'row-subtitle';
+  const relTime = document.createElement('span');
+  relTime.className = 'row-time';
+  bottom.append(subtitle, relTime);
+
+  mainBtn.append(top, bottom);
+
+  const muteBtn = document.createElement('button');
+  muteBtn.type = 'button';
+  muteBtn.className = 'row-mute-btn';
+  muteBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    invoke('toggle_mute_session', { sessionId: row._sessionId }).catch(() => {});
+  });
+
+  row.append(mainBtn, muteBtn);
+  row._refs = { dot, title, badge, subtitle, relTime, muteBtn };
+  row._lastStatus = null;
+  row._lastMuted = null;
+  return row;
+}
+
+function updateSessionRowElement(row, item, nowSec) {
+  row._sessionId = item.id;
+  row._isWelcomeCard = Boolean(item.isWelcomeCard);
+  const r = row._refs;
+  const status = item.status || 'idle';
+  if (row._lastStatus !== status) {
+    row._lastStatus = status;
+    const meta = STATUS_META[status] || STATUS_META.idle;
+    r.dot.style.background = meta.color;
+    r.badge.textContent = meta.badgeZH;
+    r.badge.style.color = meta.color;
+    r.badge.style.background =
+      status === 'idle' ? 'rgba(142,142,147,0.16)' : colorWithAlpha(meta.color, 0.14);
+  }
+  const titleText = item.title || item.id || '';
+  if (r.title.textContent !== titleText) r.title.textContent = titleText;
+  const subText = item.subtitle || '';
+  if (r.subtitle.textContent !== subText) r.subtitle.textContent = subText;
+  const timeText = relativeTimeText(item.updatedAt, nowSec);
+  if (r.relTime.textContent !== timeText) r.relTime.textContent = timeText;
+
+  const isMuted = Boolean(item.isMuted);
+  if (row._lastMuted !== isMuted) {
+    row._lastMuted = isMuted;
+    const label = isMuted ? '取消静音' : '静音此会话';
+    r.muteBtn.title = label;
+    r.muteBtn.setAttribute('aria-label', label);
+    r.muteBtn.textContent = '';
+    r.muteBtn.append(makeSvg(isMuted ? ICON_PATHS.bellSlash : ICON_PATHS.bell, 11, 2.0));
   }
 }
 
@@ -646,10 +1055,16 @@ function renderActivityStack() {
   el.activityStack.classList.toggle('hidden', !state.isActivityStackOpen);
   if (!state.isActivityStackOpen) return;
 
-  el.stackConnDot.style.background = state.bridge.connected ? 'rgb(66, 122, 255)' : 'var(--orange)';
+  const connColor = state.bridge.connected ? 'rgb(66, 122, 255)' : 'var(--orange)';
+  if (el.stackConnDot.style.background !== connColor) {
+    el.stackConnDot.style.background = connColor;
+  }
   el.stackConnPill.classList.toggle('hidden', !state.bridge.connected);
   el.stackHeaderSpacer.classList.toggle('hidden', state.bridge.connected);
-  el.stackEmptySub.textContent = `点击左下角图标或按 ${state.shortcutLabel} 随时发起新任务`;
+  const emptySubText = `点击左下角图标或按 ${state.shortcutLabel} 随时发起新任务`;
+  if (el.stackEmptySub.textContent !== emptySubText) {
+    el.stackEmptySub.textContent = emptySubText;
+  }
 
   const approvals = state.bridge.pendingApprovals;
   const sessions = state.bridge.sessions;
@@ -658,73 +1073,69 @@ function renderActivityStack() {
   el.stackEmpty.classList.toggle('hidden', total > 0);
   el.stackList.classList.toggle('hidden', total === 0);
   el.stackList.classList.toggle('scrollable', total > 4);
-  el.stackList.textContent = '';
-
-  for (const req of approvals) {
-    el.stackList.append(buildApprovalCardElement(req));
-  }
 
   const nowSec = Date.now() / 1000;
-  for (const item of sessions) {
-    const meta = STATUS_META[item.status] || STATUS_META.idle;
-    const row = document.createElement('div');
-    row.className = 'activity-row';
+  const entries = [
+    ...approvals.map((req) => ({ kind: 'approval', key: `approval:${req.id}`, data: req })),
+    ...sessions.map((item) => ({ kind: 'session', key: `session:${item.id}`, data: item })),
+  ];
 
-    const mainBtn = document.createElement('button');
-    mainBtn.type = 'button';
-    mainBtn.className = 'activity-row-main';
-    mainBtn.addEventListener('click', () => {
-      state.isActivityStackOpen = false;
-      syncRelativeTimeTimer();
-      renderAll();
-      scheduleInteractiveRectsReport();
-      if (item.isWelcomeCard) {
-        invoke('dismiss_welcome_card').catch(() => {});
+  reconcileChildren(
+    el.stackList,
+    entries,
+    (entry) => entry.key,
+    (entry) => (entry.kind === 'approval' ? createApprovalCardElement() : createSessionRowElement()),
+    (node, entry) => {
+      if (entry.kind === 'approval') {
+        updateApprovalCardElement(node, entry.data);
       } else {
-        invoke('open_dsh', { conversationId: item.id }).catch(() => {});
+        updateSessionRowElement(node, entry.data, nowSec);
       }
-    });
+    },
+  );
+}
 
-    const top = document.createElement('div');
-    top.className = 'activity-row-top';
-    const dot = document.createElement('span');
-    dot.className = 'row-dot';
-    dot.style.background = meta.color;
-    const title = document.createElement('span');
-    title.className = 'row-title';
-    title.textContent = item.title || item.id;
-    const badge = document.createElement('span');
-    badge.className = 'row-badge';
-    badge.textContent = meta.badgeZH;
-    badge.style.color = meta.color;
-    badge.style.background = item.status === 'idle' ? 'rgba(142,142,147,0.16)' : meta.color.replace('rgb(', 'rgba(').replace(')', ', 0.14)');
-    top.append(dot, title, badge);
+function createAttachmentPillElement(att) {
+  const pill = document.createElement('span');
+  pill.className = 'qc-att-pill';
+  const isImage = Boolean(att.isImage);
+  const iconEl = makeSvg(isImage ? ICON_PATHS.photo : ICON_PATHS.doc, 10, 2.0);
+  const name = document.createElement('span');
+  name.className = 'qc-att-name';
+  const removeBtn = document.createElement('button');
+  removeBtn.type = 'button';
+  removeBtn.className = 'qc-att-remove';
+  removeBtn.setAttribute('aria-label', '移除附件');
+  removeBtn.append(makeSvg(ICON_PATHS.cross, 9, 2.4));
+  removeBtn.addEventListener('click', () => {
+    if (state.quickChatSending) return;
+    state.quickChatAttachments = state.quickChatAttachments.filter((a) => a.path !== pill._attPath);
+    state.quickChatFeedback = null;
+    renderQuickChat();
+    scheduleInteractiveRectsReport();
+  });
+  pill.append(iconEl, name, removeBtn);
+  pill._refs = { iconEl, name, removeBtn };
+  pill._isImage = isImage;
+  pill._attPath = att.path;
+  return pill;
+}
 
-    const bottom = document.createElement('div');
-    bottom.className = 'activity-row-bottom';
-    const subtitle = document.createElement('span');
-    subtitle.className = 'row-subtitle';
-    subtitle.textContent = item.subtitle || '';
-    const relTime = document.createElement('span');
-    relTime.className = 'row-time';
-    relTime.textContent = relativeTimeText(item.updatedAt, nowSec);
-    bottom.append(subtitle, relTime);
-
-    mainBtn.append(top, bottom);
-
-    const muteBtn = document.createElement('button');
-    muteBtn.type = 'button';
-    muteBtn.className = 'row-mute-btn';
-    muteBtn.title = item.isMuted ? '取消静音' : '静音此会话';
-    muteBtn.setAttribute('aria-label', muteBtn.title);
-    muteBtn.append(makeSvg(item.isMuted ? ICON_PATHS.bellSlash : ICON_PATHS.bell, 11, 2.0));
-    muteBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      invoke('toggle_mute_session', { sessionId: item.id }).catch(() => {});
-    });
-
-    row.append(mainBtn, muteBtn);
-    el.stackList.append(row);
+function updateAttachmentPillElement(pill, att) {
+  pill._attPath = att.path;
+  const r = pill._refs;
+  const isImage = Boolean(att.isImage);
+  if (pill._isImage !== isImage) {
+    pill._isImage = isImage;
+    const nextIcon = makeSvg(isImage ? ICON_PATHS.photo : ICON_PATHS.doc, 10, 2.0);
+    r.iconEl.replaceWith(nextIcon);
+    r.iconEl = nextIcon;
+  }
+  if (r.name.textContent !== att.displayName) {
+    r.name.textContent = att.displayName;
+  }
+  if (r.removeBtn.disabled !== state.quickChatSending) {
+    r.removeBtn.disabled = state.quickChatSending;
   }
 }
 
@@ -734,73 +1145,103 @@ function canSendQuickChat() {
 
 function renderQuickChat() {
   el.quickChat.classList.toggle('hidden', !state.isQuickChatOpen);
-  if (!state.isQuickChatOpen) return;
+  if (!state.isQuickChatOpen) {
+    state.wasQuickChatOpen = false;
+    if (el.qcInput.disabled !== state.quickChatSending) {
+      el.qcInput.disabled = state.quickChatSending;
+    }
+    return;
+  }
+
+  const justOpened = !state.wasQuickChatOpen;
+  state.wasQuickChatOpen = true;
 
   el.qcAttachments.classList.toggle('hidden', state.quickChatAttachments.length === 0);
-  el.qcAttachments.textContent = '';
-  for (const att of state.quickChatAttachments) {
-    const pill = document.createElement('span');
-    pill.className = 'qc-att-pill';
-    pill.append(makeSvg(att.isImage ? ICON_PATHS.photo : ICON_PATHS.doc, 10, 2.0));
-    const name = document.createElement('span');
-    name.className = 'qc-att-name';
-    name.textContent = att.displayName;
-    const removeBtn = document.createElement('button');
-    removeBtn.type = 'button';
-    removeBtn.className = 'qc-att-remove';
-    removeBtn.setAttribute('aria-label', '移除附件');
-    removeBtn.append(makeSvg(ICON_PATHS.cross, 9, 2.4));
-    removeBtn.addEventListener('click', () => {
-      state.quickChatAttachments = state.quickChatAttachments.filter((a) => a.path !== att.path);
-      renderQuickChat();
-      scheduleInteractiveRectsReport();
-    });
-    pill.append(name, removeBtn);
-    el.qcAttachments.append(pill);
+  reconcileChildren(
+    el.qcAttachments,
+    state.quickChatAttachments,
+    (att) => `att:${att.path}`,
+    createAttachmentPillElement,
+    updateAttachmentPillElement,
+  );
+
+  if (el.qcInput.disabled !== state.quickChatSending) {
+    el.qcInput.disabled = state.quickChatSending;
+  }
+  if (el.qcAppshotBtn.disabled !== state.quickChatSending) {
+    el.qcAppshotBtn.disabled = state.quickChatSending;
+  }
+  if (el.qcAttachBtn.disabled !== state.quickChatSending) {
+    el.qcAttachBtn.disabled = state.quickChatSending;
   }
 
   if (el.qcInput.value !== state.quickChatDraft) {
     el.qcInput.value = state.quickChatDraft;
   }
-  el.qcInput.style.height = 'auto';
-  el.qcInput.style.height = `${Math.min(82, Math.max(22, el.qcInput.scrollHeight))}px`;
+  if (justOpened || state.quickChatDraft !== state.lastQuickChatInputHeightDraft) {
+    state.lastQuickChatInputHeightDraft = state.quickChatDraft;
+    el.qcInput.style.height = 'auto';
+    el.qcInput.style.height = `${Math.min(82, Math.max(22, el.qcInput.scrollHeight))}px`;
+  }
 
   if (state.quickChatFeedback) {
-    el.qcFeedback.textContent = state.quickChatFeedback;
-    el.qcFeedback.className = state.quickChatFeedbackKind === 'notice' ? 'notice' : 'error';
+    const cls = state.quickChatFeedbackKind === 'notice' ? 'notice' : 'error';
+    if (el.qcFeedback.textContent !== state.quickChatFeedback) {
+      el.qcFeedback.textContent = state.quickChatFeedback;
+    }
+    if (el.qcFeedback.className !== cls) {
+      el.qcFeedback.className = cls;
+    }
   } else {
-    el.qcFeedback.className = 'hidden';
-    el.qcFeedback.textContent = '';
+    if (el.qcFeedback.className !== 'hidden') {
+      el.qcFeedback.className = 'hidden';
+    }
+    if (el.qcFeedback.textContent !== '') {
+      el.qcFeedback.textContent = '';
+    }
   }
 
   el.qcSendBtn.classList.toggle('sending', state.quickChatSending);
   el.qcSendBtn.disabled = state.quickChatSending || !canSendQuickChat();
-  el.qcSendBtn.textContent = '';
-  if (state.quickChatSending) {
-    const sp = document.createElement('span');
-    sp.className = 'spinner';
-    el.qcSendBtn.append(sp);
-  } else {
-    el.qcSendBtn.append(makeSvg(ICON_PATHS.sendArrow, 13, 2.6));
+  if (state.lastQcSendBtnSending !== state.quickChatSending) {
+    state.lastQcSendBtnSending = state.quickChatSending;
+    el.qcSendBtn.textContent = '';
+    if (state.quickChatSending) {
+      const sp = document.createElement('span');
+      sp.className = 'spinner';
+      el.qcSendBtn.append(sp);
+    } else {
+      el.qcSendBtn.append(makeSvg(ICON_PATHS.sendArrow, 13, 2.6));
+    }
   }
 }
 
 function renderPetAndPill() {
   const isStashed = Boolean(state.settings.stashedEdge) && !state.settings.pureMiniMode;
-  el.root.dataset.expand = state.expandsUpward ? 'up' : 'down';
+  const expandVal = state.expandsUpward ? 'up' : 'down';
+  if (el.root.dataset.expand !== expandVal) {
+    el.root.dataset.expand = expandVal;
+  }
 
   el.petAnchor.classList.toggle('hidden', state.settings.pureMiniMode);
   const w = state.settings.mascotWidthPx;
   const h = mascotHeightPx(w);
-  el.petMascot.style.width = `${w}px`;
-  el.petMascot.style.height = `${h}px`;
+  const sizeKey = `${w}x${h}`;
+  if (sizeKey !== state.lastMascotSizeKey) {
+    state.lastMascotSizeKey = sizeKey;
+    el.petMascot.style.width = `${w}px`;
+    el.petMascot.style.height = `${h}px`;
+    state.lastDrawnSpriteKey = '';
+  }
 
   el.fileDropRing.classList.toggle('hidden', !state.isFileDropTargeted || state.settings.pureMiniMode);
   el.miniPill.classList.toggle('drop-target', state.isFileDropTargeted && state.settings.pureMiniMode);
-
   el.pillAnchor.classList.toggle('hidden', isStashed);
   el.miniPill.classList.toggle('pure-mini', state.settings.pureMiniMode);
-  el.pillChatBtn.title = `快捷对话 (${state.shortcutLabel})`;
+  const chatTitle = `快捷对话 (${state.shortcutLabel})`;
+  if (el.pillChatBtn.title !== chatTitle) {
+    el.pillChatBtn.title = chatTitle;
+  }
   el.pillChatBtn.classList.toggle('active', state.isQuickChatOpen);
 
   const dimmed =
@@ -817,16 +1258,28 @@ function renderPetAndPill() {
   el.pillActivityBadge.classList.toggle('hidden', !showBadge);
   el.pillActivityChevron.classList.toggle('hidden', showBadge);
   el.pillActivityBtn.classList.toggle('active', state.isActivityStackOpen);
-  el.pillActivityBtn.title = state.isActivityStackOpen ? '收起活动通知' : '展开活动通知';
+  const actTitle = state.isActivityStackOpen ? '收起活动通知' : '展开活动通知';
+  if (el.pillActivityBtn.title !== actTitle) {
+    el.pillActivityBtn.title = actTitle;
+  }
 
   if (showBadge) {
     const agg = aggregatePetState(state.bridge.sessions, state.bridge.pendingApprovals);
     const meta = STATUS_META[agg === 'idle' ? 'review' : agg] || STATUS_META.review;
-    el.pillActivityBadge.textContent = String(count);
-    el.pillActivityBadge.style.background = meta.color;
+    const countText = String(count);
+    if (el.pillActivityBadge.textContent !== countText) {
+      el.pillActivityBadge.textContent = countText;
+    }
+    if (el.pillActivityBadge.style.background !== meta.color) {
+      el.pillActivityBadge.style.background = meta.color;
+    }
   } else {
     const pointUp = state.expandsUpward ? !state.isActivityStackOpen : state.isActivityStackOpen;
-    el.pillActivityChevron.innerHTML = pointUp ? ICON_PATHS.chevronUp : ICON_PATHS.chevronDown;
+    const dirKey = pointUp ? 'up' : 'down';
+    if (state.lastPillChevronDir !== dirKey) {
+      state.lastPillChevronDir = dirKey;
+      setSvgShapes(el.pillActivityChevron, pointUp ? ICON_PATHS.chevronUp : ICON_PATHS.chevronDown);
+    }
   }
 
   const showMenu = state.isContextMenuOpen && !isStashed;
@@ -859,7 +1312,12 @@ function clearQuickChatFallbackTimer() {
 
 function openQuickChat() {
   clearQuickChatFallbackTimer();
+  state.petDoubleClickRevert = null;
   state.isContextMenuOpen = false;
+  if (state.isActivityStackOpen) {
+    state.isActivityStackOpen = false;
+    syncRelativeTimeTimer();
+  }
   if (state.settings.stashedEdge) unstashFromEdge();
   state.isQuickChatOpen = true;
   state.quickChatFeedbackKind = 'error';
@@ -868,12 +1326,15 @@ function openQuickChat() {
   scheduleInteractiveRectsReport();
   invoke('focus_main_window', { focus: true }).catch(() => {});
   setTimeout(() => {
-    if (state.isQuickChatOpen) el.qcInput.focus();
+    if (state.isQuickChatOpen && !state.quickChatSending && state.isVisible) {
+      el.qcInput.focus();
+    }
   }, 30);
 }
 
 function closeQuickChat() {
   clearQuickChatFallbackTimer();
+  state.petDoubleClickRevert = null;
   state.isQuickChatOpen = false;
   state.quickChatFeedbackKind = 'error';
   state.quickChatFeedback = null;
@@ -888,9 +1349,18 @@ function toggleQuickChat() {
 }
 
 function toggleActivityStack() {
+  state.petDoubleClickRevert = null;
   state.isContextMenuOpen = false;
   if (state.settings.stashedEdge) unstashFromEdge();
-  state.isActivityStackOpen = !state.isActivityStackOpen;
+  const opening = !state.isActivityStackOpen;
+  if (opening && state.isQuickChatOpen) {
+    clearQuickChatFallbackTimer();
+    state.isQuickChatOpen = false;
+    state.quickChatFeedbackKind = 'error';
+    state.quickChatFeedback = null;
+    invoke('focus_main_window', { focus: false }).catch(() => {});
+  }
+  state.isActivityStackOpen = opening;
   syncRelativeTimeTimer();
   renderAll();
   scheduleInteractiveRectsReport();
@@ -922,6 +1392,14 @@ async function submitQuickChat() {
   try {
     const res = await invoke('send_quick_chat', { prompt, attachments });
     state.quickChatSending = false;
+    if (!state.isVisible) {
+      if (res && res.ok) {
+        state.quickChatDraft = '';
+        state.quickChatAttachments = [];
+      }
+      renderQuickChat();
+      return;
+    }
     if (res && res.ok) {
       if (res.clipboardFallbackText || res.sessionId === 'clipboard-fallback') {
         state.quickChatDraft = '';
@@ -932,7 +1410,7 @@ async function submitQuickChat() {
         clearQuickChatFallbackTimer();
         state.quickChatFallbackTimer = setTimeout(() => {
           state.quickChatFallbackTimer = null;
-          if (state.quickChatFeedbackKind === 'notice') closeQuickChat();
+          if (state.isVisible && state.quickChatFeedbackKind === 'notice') closeQuickChat();
         }, 1200);
       } else {
         state.quickChatDraft = '';
@@ -951,6 +1429,14 @@ async function submitQuickChat() {
       } catch {
         copied = false;
       }
+      if (!state.isVisible) {
+        if (copied) {
+          state.quickChatDraft = '';
+          state.quickChatAttachments = [];
+        }
+        renderQuickChat();
+        return;
+      }
       if (copied) {
         state.quickChatDraft = '';
         state.quickChatAttachments = [];
@@ -960,7 +1446,7 @@ async function submitQuickChat() {
         clearQuickChatFallbackTimer();
         state.quickChatFallbackTimer = setTimeout(() => {
           state.quickChatFallbackTimer = null;
-          if (state.quickChatFeedbackKind === 'notice') closeQuickChat();
+          if (state.isVisible && state.quickChatFeedbackKind === 'notice') closeQuickChat();
         }, 1200);
       } else {
         state.quickChatFeedbackKind = 'error';
@@ -974,6 +1460,10 @@ async function submitQuickChat() {
     }
   } catch (err) {
     state.quickChatSending = false;
+    if (!state.isVisible) {
+      renderQuickChat();
+      return;
+    }
     state.quickChatFeedbackKind = 'error';
     state.quickChatFeedback = String(err || '发送失败');
     renderQuickChat();
@@ -982,11 +1472,14 @@ async function submitQuickChat() {
 }
 
 function syncRelativeTimeTimer() {
-  if (state.isActivityStackOpen && state.relativeTimeTimer === null) {
+  const shouldRun = state.isActivityStackOpen && state.isVisible && !isPowerPaused();
+  if (shouldRun && state.relativeTimeTimer === null) {
     state.relativeTimeTimer = setInterval(() => {
-      if (state.isActivityStackOpen) renderActivityStack();
+      if (state.isActivityStackOpen && state.isVisible && !isPowerPaused()) {
+        renderActivityStack();
+      }
     }, 30000);
-  } else if (!state.isActivityStackOpen && state.relativeTimeTimer !== null) {
+  } else if (!shouldRun && state.relativeTimeTimer !== null) {
     clearInterval(state.relativeTimeTimer);
     state.relativeTimeTimer = null;
   }
@@ -997,19 +1490,40 @@ function syncRelativeTimeTimer() {
 function handlePetClick() {
   if (state.isContextMenuOpen) {
     state.isContextMenuOpen = false;
+    state.petDoubleClickRevert = null;
     renderAll();
     scheduleInteractiveRectsReport();
     return;
   }
   if (state.settings.stashedEdge) {
+    state.petDoubleClickRevert = null;
     unstashFromEdge();
+    if (state.isQuickChatOpen) {
+      clearQuickChatFallbackTimer();
+      state.isQuickChatOpen = false;
+      state.quickChatFeedbackKind = 'error';
+      state.quickChatFeedback = null;
+      invoke('focus_main_window', { focus: false }).catch(() => {});
+    }
     state.isActivityStackOpen = true;
     syncRelativeTimeTimer();
     renderAll();
     scheduleInteractiveRectsReport();
     return;
   }
-  state.isActivityStackOpen = !state.isActivityStackOpen;
+  const now = performance.now();
+  if (!state.petDoubleClickRevert || now - state.petDoubleClickRevert.at > 550) {
+    state.petDoubleClickRevert = { at: now, open: state.isActivityStackOpen };
+  }
+  const opening = !state.isActivityStackOpen;
+  if (opening && state.isQuickChatOpen) {
+    clearQuickChatFallbackTimer();
+    state.isQuickChatOpen = false;
+    state.quickChatFeedbackKind = 'error';
+    state.quickChatFeedback = null;
+    invoke('focus_main_window', { focus: false }).catch(() => {});
+  }
+  state.isActivityStackOpen = opening;
   syncRelativeTimeTimer();
   renderAll();
   scheduleInteractiveRectsReport();
@@ -1021,8 +1535,21 @@ function handlePetDoubleClick() {
   state.isDragging = false;
   state.dragDidMove = false;
   if (state.settings.stashedEdge) {
+    state.petDoubleClickRevert = null;
     unstashFromEdge();
     return;
+  }
+  if (state.petDoubleClickRevert && performance.now() - state.petDoubleClickRevert.at <= 650) {
+    const prevOpen = state.petDoubleClickRevert.open;
+    state.petDoubleClickRevert = null;
+    if (state.isActivityStackOpen !== prevOpen) {
+      state.isActivityStackOpen = prevOpen;
+      syncRelativeTimeTimer();
+      renderAll();
+      scheduleInteractiveRectsReport();
+    }
+  } else {
+    state.petDoubleClickRevert = null;
   }
   const firstSession = state.bridge.sessions.find((s) => s && !s.isWelcomeCard);
   const firstId = firstSession ? firstSession.id : null;
@@ -1152,25 +1679,30 @@ function beginDragPointer(ev, targetEl, isPureMiniTap) {
     state.isContextMenuOpen = false;
     renderAll();
   }
-  const nowMs = performance.now();
-  const tapDist = Math.hypot(
-    ev.clientX - state.lastPrimaryTapClient.x,
-    ev.clientY - state.lastPrimaryTapClient.y,
-  );
-  const isDoubleTap =
-    !dismissedContextMenu &&
-    state.lastPrimaryTapTarget === targetEl &&
-    state.lastPrimaryTapAt > 0 &&
-    nowMs - state.lastPrimaryTapAt <= 350 &&
-    tapDist <= 6;
-  state.dragIsDoubleTap = isDoubleTap;
-  if (isDoubleTap || dismissedContextMenu) {
-    state.lastPrimaryTapAt = 0;
-    state.lastPrimaryTapTarget = null;
+  if (isPureMiniTap) {
+    // Never suppress rapid clicks on the pure-mini pill.
+    state.dragIsDoubleTap = false;
   } else {
-    state.lastPrimaryTapAt = nowMs;
-    state.lastPrimaryTapTarget = targetEl;
-    state.lastPrimaryTapClient = { x: ev.clientX, y: ev.clientY };
+    const nowMs = performance.now();
+    const tapDist = Math.hypot(
+      ev.clientX - state.lastPrimaryTapClient.x,
+      ev.clientY - state.lastPrimaryTapClient.y,
+    );
+    const isDoubleTap =
+      !dismissedContextMenu &&
+      state.lastPrimaryTapTarget === targetEl &&
+      state.lastPrimaryTapAt > 0 &&
+      nowMs - state.lastPrimaryTapAt <= 350 &&
+      tapDist <= 6;
+    state.dragIsDoubleTap = isDoubleTap;
+    if (isDoubleTap || dismissedContextMenu) {
+      state.lastPrimaryTapAt = 0;
+      state.lastPrimaryTapTarget = null;
+    } else {
+      state.lastPrimaryTapAt = nowMs;
+      state.lastPrimaryTapTarget = targetEl;
+      state.lastPrimaryTapClient = { x: ev.clientX, y: ev.clientY };
+    }
   }
   state.isHoveringPet = false;
   state.isDragging = true;
@@ -1240,6 +1772,7 @@ function moveDragPointer(ev) {
     state.dragDidMove = true;
     state.lastPrimaryTapAt = 0;
     state.lastPrimaryTapTarget = null;
+    state.petDoubleClickRevert = null;
     state.currentGazeCell = null;
     if (state.isActivityStackOpen) state.isActivityStackOpen = false;
     if (state.isQuickChatOpen) closeQuickChat();
@@ -1251,6 +1784,15 @@ function moveDragPointer(ev) {
       state.dragNativeFallbackTriggered = true;
       const targetEl = state.dragTargetEl;
       const pointerId = state.dragPointerId;
+      // Clear drag state BEFORE releasePointerCapture so lostpointercapture won't re-enter.
+      state.isDragging = false;
+      state.dragPointerId = null;
+      state.dragTargetEl = null;
+      state.dragOrigin = null;
+      state.dragIsDoubleTap = false;
+      state.dragDismissedContextMenu = false;
+      state.directionalHeading = null;
+      state.dragSamples = [];
       if (targetEl && pointerId !== null) {
         try {
           targetEl.releasePointerCapture(pointerId);
@@ -1258,15 +1800,7 @@ function moveDragPointer(ev) {
           // Ignore release errors.
         }
       }
-      state.dragPointerId = null;
-      state.dragTargetEl = null;
-      state.dragOrigin = null;
-      state.isDragging = false;
-      state.dragIsDoubleTap = false;
-      state.dragDismissedContextMenu = false;
       renderStatusDot();
-      state.directionalHeading = null;
-      state.dragSamples = [];
       refreshAnimationLoop(true);
       scheduleInteractiveRectsReport();
       invoke('start_native_drag_fallback').catch(() => {});
@@ -1284,17 +1818,10 @@ async function cancelDragPointer(ev) {
   if (ev && ev.pointerId !== undefined && ev.pointerId !== state.dragPointerId) return;
   const targetEl = state.dragTargetEl;
   const pointerId = state.dragPointerId;
+  const didMove = state.dragDidMove;
 
-  if (targetEl && pointerId !== null) {
-    try {
-      targetEl.releasePointerCapture(pointerId);
-    } catch {
-      // Ignore release errors.
-    }
-  }
-
+  // Clear drag state BEFORE releasePointerCapture so lostpointercapture won't re-enter.
   state.isDragging = false;
-  renderStatusDot();
   state.dragPointerId = null;
   state.dragTargetEl = null;
   state.dragOrigin = null;
@@ -1307,6 +1834,16 @@ async function cancelDragPointer(ev) {
   state.dragStepQueued = false;
   state.dragNativeFallbackTriggered = false;
 
+  if (targetEl && pointerId !== null) {
+    try {
+      targetEl.releasePointerCapture(pointerId);
+    } catch {
+      // Ignore release errors.
+    }
+  }
+
+  renderStatusDot();
+
   if (state.dragStartPending) {
     state.dragEndedBeforeStart = true;
   } else if (state.capabilities.absolutePosition) {
@@ -1316,22 +1853,24 @@ async function cancelDragPointer(ev) {
   if (!state.settings.stashedEdge) {
     clampToCurrentMonitor();
   }
+  if (didMove) {
+    persistCurrentDisplayPosition();
+    scheduleSaveSettings(true);
+  }
   refreshAnimationLoop(true);
   scheduleInteractiveRectsReport();
 }
 
 function cleanupOnHide() {
   cancelMotionAnimations();
+  if (state.rectReportRafId !== null) {
+    cancelAnimationFrame(state.rectReportRafId);
+    state.rectReportRafId = null;
+  }
   if (state.isDragging) {
     const targetEl = state.dragTargetEl;
     const pointerId = state.dragPointerId;
-    if (targetEl && pointerId !== null) {
-      try {
-        targetEl.releasePointerCapture(pointerId);
-      } catch {
-        // Ignore release errors.
-      }
-    }
+    // Clear drag state BEFORE releasePointerCapture so lostpointercapture won't re-enter.
     state.isDragging = false;
     state.dragPointerId = null;
     state.dragTargetEl = null;
@@ -1342,6 +1881,13 @@ function cleanupOnHide() {
     state.dragSamples = [];
     state.dragStepQueued = false;
     state.dragNativeFallbackTriggered = false;
+    if (targetEl && pointerId !== null) {
+      try {
+        targetEl.releasePointerCapture(pointerId);
+      } catch {
+        // Ignore release errors.
+      }
+    }
     if (state.dragStartPending) {
       state.dragEndedBeforeStart = true;
     } else if (state.capabilities.absolutePosition) {
@@ -1350,6 +1896,7 @@ function cleanupOnHide() {
   }
   state.dragIsDoubleTap = false;
   state.dragDismissedContextMenu = false;
+  state.petDoubleClickRevert = null;
   if (state.overrideTimer !== null) {
     clearTimeout(state.overrideTimer);
     state.overrideTimer = null;
@@ -1375,6 +1922,7 @@ function cleanupOnHide() {
 async function endDragPointer(ev) {
   if (!state.isDragging || ev.pointerId !== state.dragPointerId) return;
   const targetEl = state.dragTargetEl;
+  const pointerId = state.dragPointerId;
   const origin = state.dragOrigin;
   const wasPureMiniTap = state.dragIsPureMiniTap;
   const wasDoubleTap = state.dragIsDoubleTap;
@@ -1382,16 +1930,8 @@ async function endDragPointer(ev) {
   const tapLocalX = state.dragStartLocalX;
   const didMove = state.dragDidMove;
 
-  if (targetEl) {
-    try {
-      targetEl.releasePointerCapture(ev.pointerId);
-    } catch {
-      // Ignore release errors.
-    }
-  }
-
+  // Clear drag state BEFORE releasePointerCapture so lostpointercapture won't re-enter.
   state.isDragging = false;
-  renderStatusDot();
   state.dragPointerId = null;
   state.dragTargetEl = null;
   state.dragOrigin = null;
@@ -1400,6 +1940,16 @@ async function endDragPointer(ev) {
   state.dragIsDoubleTap = false;
   state.dragDismissedContextMenu = false;
   state.dragStepQueued = false;
+
+  if (targetEl && pointerId !== null) {
+    try {
+      targetEl.releasePointerCapture(pointerId);
+    } catch {
+      // Ignore release errors.
+    }
+  }
+
+  renderStatusDot();
 
   if (didMove && origin && state.capabilities.absolutePosition && !state.dragNativeFallbackTriggered) {
     try {
@@ -1467,7 +2017,13 @@ async function endDragPointer(ev) {
   const mon = activeMonitor();
 
   if (mon && state.settings.edgeStashEnabled && !state.settings.pureMiniMode) {
-    const stash = checkEdgeStashPhysical(state.winPosPhys, mon, state.settings, state.expandsUpward);
+    const stash = checkEdgeStashPhysical(
+      state.winPosPhys,
+      mon,
+      state.settings,
+      state.expandsUpward,
+      state.monitorsInfo,
+    );
     if (stash) {
       state.directionalHeading = null;
       state.settings.stashedEdge = stash.edge;
@@ -1496,7 +2052,45 @@ async function endDragPointer(ev) {
   }
 }
 
-// --- Interactive Rects Reporting ---
+// --- Interactive Rects Reporting (Untransformed Layout Bounds) ---
+
+function untransformedLayoutRect(node) {
+  const width = node.offsetWidth;
+  const height = node.offsetHeight;
+  if (width <= 0 || height <= 0) return null;
+
+  let left = 0;
+  let top = 0;
+  let cur = node;
+  while (cur && cur !== el.root) {
+    left += cur.offsetLeft;
+    top += cur.offsetTop;
+    const parent = cur.offsetParent;
+    if (!parent || parent === document.body || parent === document.documentElement) {
+      break;
+    }
+    left -= parent.scrollLeft || 0;
+    top -= parent.scrollTop || 0;
+    left += parent.clientLeft || 0;
+    top += parent.clientTop || 0;
+    cur = parent;
+  }
+
+  // Account for static translateX(-50%) centering on #context-menu in pure-mini mode.
+  if (
+    node === el.contextMenu &&
+    (node.classList.contains('mini-up') || node.classList.contains('mini-down'))
+  ) {
+    left -= width / 2;
+  }
+
+  return {
+    x: Math.round(left),
+    y: Math.round(top),
+    width: Math.round(width),
+    height: Math.round(height),
+  };
+}
 
 function collectInteractiveRects() {
   const candidates = [
@@ -1510,29 +2104,32 @@ function collectInteractiveRects() {
   const rects = [];
   for (const node of candidates) {
     if (!node || node.classList.contains('hidden')) continue;
-    const r = node.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    rects.push({
-      x: Math.round(r.left),
-      y: Math.round(r.top),
-      width: Math.round(r.width),
-      height: Math.round(r.height),
-    });
+    const rect = untransformedLayoutRect(node);
+    if (rect) rects.push(rect);
   }
   return rects;
 }
 
 function scheduleInteractiveRectsReport() {
+  if (!state.isVisible || state.isDragging) return;
   if (state.rectReportRafId !== null) return;
   state.rectReportRafId = requestAnimationFrame(() => {
     state.rectReportRafId = null;
+    if (!state.isVisible || state.isDragging) return;
     const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
     const isStashed = Boolean(state.settings.stashedEdge) && !state.settings.pureMiniMode;
     const payload = {
       rects: collectInteractiveRects(),
-      needsOutsideClick: state.isContextMenuOpen || state.isQuickChatOpen,
+      needsOutsideClick:
+        (state.isContextMenuOpen || state.isQuickChatOpen) &&
+        !state.isPickingFiles &&
+        !state.isCapturingAppshot,
       isStashed,
-      gazeEnabled: state.settings.gazeTrackingEnabled && !state.settings.pureMiniMode && !isStashed,
+      gazeEnabled:
+        state.settings.gazeTrackingEnabled &&
+        !state.settings.pureMiniMode &&
+        !isStashed &&
+        !state.lowPowerMode,
       autoHidePill: state.settings.autoHidePillWhenFar && !state.settings.pureMiniMode && !isStashed,
       mascotCenterLocal: [anchor.left + anchor.width / 2, anchor.top + anchor.height / 2],
       mascotWidthPx: state.settings.mascotWidthPx,
@@ -1546,19 +2143,39 @@ function scheduleInteractiveRectsReport() {
 
 // --- Bridge Snapshot Handling ---
 
-function applyBridgeState(snapshot) {
+function applyBridgeState(snapshot, { isBootstrap = false } = {}) {
   if (!snapshot || typeof snapshot !== 'object') return;
   const approvals = Array.isArray(snapshot.pendingApprovals) ? snapshot.pendingApprovals : [];
   const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
 
+  const nowMs = Date.now();
+  const activeIds = new Set();
   let newApprovalArrived = false;
-  const nextIds = new Set();
   for (const req of approvals) {
     if (!req || !req.id) continue;
-    nextIds.add(req.id);
-    if (!state.seenApprovalIds.has(req.id)) newApprovalArrived = true;
+    activeIds.add(req.id);
+    const prevSeen = state.seenApprovalIds.get(req.id);
+    if (prevSeen === undefined || nowMs - prevSeen > APPROVAL_SEEN_TTL_MS) {
+      newApprovalArrived = true;
+    }
+    state.seenApprovalIds.delete(req.id);
+    state.seenApprovalIds.set(req.id, nowMs);
   }
-  state.seenApprovalIds = nextIds;
+  for (const [id, ts] of state.seenApprovalIds.entries()) {
+    if (!activeIds.has(id) && nowMs - ts > APPROVAL_SEEN_TTL_MS) {
+      state.seenApprovalIds.delete(id);
+    }
+  }
+  while (state.seenApprovalIds.size > MAX_SEEN_APPROVAL_IDS) {
+    const oldestKey = state.seenApprovalIds.keys().next().value;
+    if (activeIds.has(oldestKey)) break;
+    state.seenApprovalIds.delete(oldestKey);
+  }
+  for (const id of Array.from(state.resolvingApprovalIds)) {
+    if (!activeIds.has(id)) {
+      state.resolvingApprovalIds.delete(id);
+    }
+  }
 
   state.bridge = {
     connected: Boolean(snapshot.connected),
@@ -1567,38 +2184,44 @@ function applyBridgeState(snapshot) {
     pendingApprovals: approvals,
   };
 
-  if (newApprovalArrived) {
-    if (state.settings.stashedEdge) unstashFromEdge();
-    if (!state.isVisible) {
-      state.isVisible = true;
-      state.lastRectPayloadKey = '';
-      invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
-    }
-    playStatusSound('waiting', state.settings.soundEffectsEnabled);
-    state.isActivityStackOpen = true;
-    syncRelativeTimeTimer();
-  }
-
-  if (snapshot.escalation && snapshot.escalation.status) {
-    const st = snapshot.escalation.status;
-    if (state.settings.stashedEdge && (st === 'waiting' || st === 'failed')) {
-      unstashFromEdge();
-    }
-    if (state.settings.visibilityMode === 'on-demand' && !state.isVisible) {
-      state.isVisible = true;
-      state.lastRectPayloadKey = '';
-      invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
-    }
-    if (state.isVisible) {
-      if (!(newApprovalArrived && st === 'waiting')) {
-        playStatusSound(st, state.settings.soundEffectsEnabled);
+  if (!isBootstrap) {
+    if (newApprovalArrived) {
+      if (state.settings.stashedEdge) unstashFromEdge();
+      if (!state.isVisible) {
+        state.isVisible = true;
+        state.lastRectPayloadKey = '';
+        state.lastDrawnSpriteKey = '';
+        invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
       }
-      if (st === 'review' || st === 'failed') {
-        resetCelebrationWindow(st);
-      }
-      if (st === 'review' || st === 'waiting') {
+      playStatusSound('waiting', state.settings.soundEffectsEnabled);
+      if (!state.isQuickChatOpen) {
         state.isActivityStackOpen = true;
         syncRelativeTimeTimer();
+      }
+    }
+
+    if (snapshot.escalation && snapshot.escalation.status) {
+      const st = snapshot.escalation.status;
+      if (state.settings.stashedEdge && (st === 'waiting' || st === 'failed')) {
+        unstashFromEdge();
+      }
+      if (state.settings.visibilityMode === 'on-demand' && !state.isVisible) {
+        state.isVisible = true;
+        state.lastRectPayloadKey = '';
+        state.lastDrawnSpriteKey = '';
+        invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
+      }
+      if (state.isVisible) {
+        if (!(newApprovalArrived && st === 'waiting')) {
+          playStatusSound(st, state.settings.soundEffectsEnabled);
+        }
+        if (st === 'review' || st === 'failed') {
+          resetCelebrationWindow(st);
+        }
+        if ((st === 'review' || st === 'waiting') && !state.isQuickChatOpen) {
+          state.isActivityStackOpen = true;
+          syncRelativeTimeTimer();
+        }
       }
     }
   }
@@ -1614,6 +2237,7 @@ function bindDomEvents() {
   el.petMascot.addEventListener('pointermove', moveDragPointer);
   el.petMascot.addEventListener('pointerup', endDragPointer);
   el.petMascot.addEventListener('pointercancel', cancelDragPointer);
+  el.petMascot.addEventListener('lostpointercapture', cancelDragPointer);
   el.petMascot.addEventListener('dblclick', (e) => {
     e.preventDefault();
     handlePetDoubleClick();
@@ -1634,7 +2258,7 @@ function bindDomEvents() {
     refreshAnimationLoop(false);
   });
 
-  // Pure mini pill supports drag + left/right half tap + double-click + right-click.
+  // Pure mini pill supports drag + left/right half tap + right-click (no dblclick).
   el.miniPill.addEventListener('pointerdown', (e) => {
     if (!state.settings.pureMiniMode) return;
     beginDragPointer(e, el.miniPill, true);
@@ -1642,11 +2266,7 @@ function bindDomEvents() {
   el.miniPill.addEventListener('pointermove', moveDragPointer);
   el.miniPill.addEventListener('pointerup', endDragPointer);
   el.miniPill.addEventListener('pointercancel', cancelDragPointer);
-  el.miniPill.addEventListener('dblclick', (e) => {
-    if (!state.settings.pureMiniMode) return;
-    e.preventDefault();
-    handlePetDoubleClick();
-  });
+  el.miniPill.addEventListener('lostpointercapture', cancelDragPointer);
   el.miniPill.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     state.isContextMenuOpen = !state.isContextMenuOpen;
@@ -1654,15 +2274,37 @@ function bindDomEvents() {
     scheduleInteractiveRectsReport();
   });
 
+  window.addEventListener('blur', () => {
+    cancelDragPointer();
+  });
+
+  el.root.addEventListener('animationend', () => {
+    scheduleInteractiveRectsReport();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (isPowerPaused()) {
+      stopFrameTimer();
+      el.petCanvasWrap.classList.remove('floating');
+      syncRelativeTimeTimer();
+    } else {
+      if (state.isActivityStackOpen && state.isVisible) {
+        renderActivityStack();
+      }
+      syncRelativeTimeTimer();
+      refreshAnimationLoop(true);
+    }
+  });
+
   el.pillChatBtn.addEventListener('click', (e) => {
-    if (state.settings.pureMiniMode) {
+    if (state.settings.pureMiniMode && e.detail !== 0) {
       e.preventDefault();
       return;
     }
     toggleQuickChat();
   });
   el.pillActivityBtn.addEventListener('click', (e) => {
-    if (state.settings.pureMiniMode) {
+    if (state.settings.pureMiniMode && e.detail !== 0) {
       e.preventDefault();
       return;
     }
@@ -1689,6 +2331,9 @@ function bindDomEvents() {
     toggleActivityStack();
   });
 
+  el.qcInput.addEventListener('compositionend', () => {
+    state.lastCompositionEndAt = performance.now();
+  });
   el.qcInput.addEventListener('input', () => {
     clearQuickChatFallbackTimer();
     state.quickChatFeedback = null;
@@ -1697,7 +2342,7 @@ function bindDomEvents() {
     scheduleInteractiveRectsReport();
   });
   el.qcInput.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.keyCode === 229 || performance.now() - state.lastCompositionEndAt < 50) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -1708,10 +2353,12 @@ function bindDomEvents() {
     }
   });
   el.qcAppshotBtn.addEventListener('click', async () => {
-    if (state.isCapturingAppshot) return;
+    if (state.isCapturingAppshot || state.quickChatSending) return;
     state.isCapturingAppshot = true;
+    scheduleInteractiveRectsReport();
     try {
       const path = await invoke('capture_appshot');
+      if (!state.isVisible) return;
       if (path) {
         attachPaths([path]);
       } else if (state.isQuickChatOpen) {
@@ -1719,19 +2366,24 @@ function bindDomEvents() {
         el.qcInput.focus();
       }
     } catch (err) {
+      if (!state.isVisible) return;
       state.quickChatFeedbackKind = 'error';
       state.quickChatFeedback = (err && err.message) || String(err || '截图失败');
       renderQuickChat();
       scheduleInteractiveRectsReport();
     } finally {
+      state.suppressOutsideClickUntil = performance.now() + 350;
       state.isCapturingAppshot = false;
+      scheduleInteractiveRectsReport();
     }
   });
   el.qcAttachBtn.addEventListener('click', async () => {
-    if (state.isPickingFiles) return;
+    if (state.isPickingFiles || state.quickChatSending) return;
     state.isPickingFiles = true;
+    scheduleInteractiveRectsReport();
     try {
       const paths = await invoke('pick_attachment_files');
+      if (!state.isVisible) return;
       if (Array.isArray(paths) && paths.length > 0) {
         attachPaths(paths);
       } else if (state.isQuickChatOpen) {
@@ -1739,12 +2391,15 @@ function bindDomEvents() {
         el.qcInput.focus();
       }
     } catch (err) {
+      if (!state.isVisible) return;
       state.quickChatFeedbackKind = 'error';
       state.quickChatFeedback = (err && err.message) || String(err || '选择文件失败');
       renderQuickChat();
       scheduleInteractiveRectsReport();
     } finally {
+      state.suppressOutsideClickUntil = performance.now() + 350;
       state.isPickingFiles = false;
+      scheduleInteractiveRectsReport();
     }
   });
   el.qcCloseBtn.addEventListener('click', closeQuickChat);
@@ -1778,6 +2433,7 @@ function bindDomEvents() {
   );
 
   document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229 || performance.now() - state.lastCompositionEndAt < 50) return;
     if (e.key !== 'Escape') return;
     if (state.isContextMenuOpen) {
       state.isContextMenuOpen = false;
@@ -1804,6 +2460,7 @@ function bindDomEvents() {
 
 function reconcilePetCache(prevPets, nextPets) {
   const nextById = new Map(nextPets.map((p) => [p.id, p]));
+  let invalidated = false;
   for (const oldPet of prevPets) {
     const nextPet = nextById.get(oldPet.id);
     if (
@@ -1814,7 +2471,11 @@ function reconcilePetCache(prevPets, nextPets) {
       nextPet.folderName !== oldPet.folderName
     ) {
       spriteCache.invalidatePet(oldPet.id);
+      invalidated = true;
     }
+  }
+  if (invalidated) {
+    state.lastDrawnSpriteKey = '';
   }
 }
 
@@ -1825,12 +2486,22 @@ async function bindTauriEvents() {
 
   await listen('whale://settings-updated', (event) => {
     const prev = state.settings;
-    state.settings = normalizeSettings(event.payload);
+    const incoming = normalizeSettings(event.payload);
+    if (state.unstashRafId !== null || (state.isDragging && state.dragDidMove)) {
+      incoming.stashedEdge = null;
+    }
+    state.settings = incoming;
+
     if (prev.selectedPetId !== state.settings.selectedPetId) {
       state.currentGazeCell = null;
+      state.lastDrawnSpriteKey = '';
     }
-    if (state.settings.pureMiniMode && state.settings.stashedEdge) {
-      state.settings.stashedEdge = null;
+    if (state.settings.pureMiniMode) {
+      state.isHoveringPet = false;
+      state.currentGazeCell = null;
+      if (state.settings.stashedEdge) {
+        state.settings.stashedEdge = null;
+      }
     }
     if (!state.settings.gazeTrackingEnabled || state.settings.stashedEdge) {
       state.currentGazeCell = null;
@@ -1838,13 +2509,48 @@ async function bindTauriEvents() {
     if (!state.settings.autoHidePillWhenFar) {
       state.isPointerNearPet = false;
     }
-    if (
-      (prev.mascotWidthPx !== state.settings.mascotWidthPx ||
-        prev.pureMiniMode !== state.settings.pureMiniMode) &&
-      !state.settings.stashedEdge
+
+    const prevStashedEdge = prev.stashedEdge;
+    const shouldUnstashBecauseDisabled =
+      !state.settings.edgeStashEnabled &&
+      !state.settings.pureMiniMode &&
+      Boolean(state.settings.stashedEdge || prevStashedEdge);
+
+    if (shouldUnstashBecauseDisabled) {
+      state.settings.stashedEdge = state.settings.stashedEdge || prevStashedEdge;
+      unstashFromEdge();
+    } else if (
+      prev.mascotWidthPx !== state.settings.mascotWidthPx ||
+      prev.pureMiniMode !== state.settings.pureMiniMode
+    ) {
+      if (state.settings.stashedEdge && !state.settings.pureMiniMode) {
+        const mon = activeMonitor();
+        if (mon && state.capabilities.absolutePosition) {
+          const pos = stashedOriginPhysical(
+            state.winPosPhys,
+            state.settings.stashedEdge,
+            mon,
+            state.settings,
+            state.expandsUpward,
+          );
+          const rx = Math.round(pos.x);
+          const ry = Math.round(pos.y);
+          if (rx !== Math.round(state.winPosPhys.x) || ry !== Math.round(state.winPosPhys.y)) {
+            applyWindowPosition(rx, ry);
+          }
+        }
+      } else {
+        clampToCurrentMonitor();
+      }
+    } else if (
+      prevStashedEdge &&
+      !state.settings.stashedEdge &&
+      state.unstashRafId === null &&
+      !state.isDragging
     ) {
       clampToCurrentMonitor();
     }
+
     let becameVisible = false;
     if (state.settings.visibilityMode === 'hidden' && state.isVisible) {
       state.isVisible = false;
@@ -1853,12 +2559,28 @@ async function bindTauriEvents() {
       state.isVisible = true;
       becameVisible = true;
       state.lastRectPayloadKey = '';
+      state.lastDrawnSpriteKey = '';
       if (prev.visibilityMode === 'hidden' || prev.visibilityMode === 'on-demand') {
         state.lastWokenFromHiddenAt = performance.now();
       }
     }
+
+    if (
+      !prev.gazeTrackingEnabled &&
+      state.settings.gazeTrackingEnabled &&
+      !state.settings.pureMiniMode &&
+      !state.settings.stashedEdge
+    ) {
+      reevaluateGazeFromLastCursor();
+    }
+
     renderAll();
-    refreshAnimationLoop(prev.selectedPetId !== state.settings.selectedPetId || becameVisible);
+    refreshAnimationLoop(
+      prev.selectedPetId !== state.settings.selectedPetId ||
+        prev.mascotWidthPx !== state.settings.mascotWidthPx ||
+        prev.pureMiniMode !== state.settings.pureMiniMode ||
+        becameVisible,
+    );
     scheduleInteractiveRectsReport();
   });
 
@@ -1866,6 +2588,7 @@ async function bindTauriEvents() {
     if (Array.isArray(event.payload) && event.payload.length > 0) {
       reconcilePetCache(state.pets, event.payload);
       state.pets = event.payload;
+      state.lastDrawnSpriteKey = '';
       refreshAnimationLoop(true);
     }
   });
@@ -1877,6 +2600,18 @@ async function bindTauriEvents() {
     const scale = Number.isFinite(p.scaleFactor) && p.scaleFactor > 0 ? p.scaleFactor : 1;
     if (Number.isFinite(p.scaleFactor) && p.scaleFactor > 0) {
       state.currentScaleFactor = p.scaleFactor;
+    }
+    if (Number.isFinite(p.screenX) && Number.isFinite(p.screenY)) {
+      state.lastCursorPhys = { x: p.screenX, y: p.screenY };
+    }
+    if (
+      Number.isFinite(p.winX) &&
+      Number.isFinite(p.winY) &&
+      !state.isDragging &&
+      state.throwRafId === null &&
+      state.unstashRafId === null
+    ) {
+      state.winPosPhys = { x: p.winX, y: p.winY };
     }
 
     if (state.isHoveringPet) {
@@ -1906,44 +2641,25 @@ async function bindTauriEvents() {
       if (state.settings.autoHidePillWhenFar) renderPetAndPill();
     }
 
-    const eff = effectiveAnimationState();
-    const pet = currentPet();
-    const supportsGaze = pet.spriteVersionNumber === 2 || pet.spriteVersionNumber === 3;
-    if (
-      state.settings.gazeTrackingEnabled &&
-      !state.settings.pureMiniMode &&
-      !state.settings.stashedEdge &&
-      !state.isDragging &&
-      state.directionalHeading === null &&
-      eff === 'idle' &&
-      supportsGaze
-    ) {
-      const anchor = mascotRectInCanvas(state.settings, state.expandsUpward);
-      const centerPhys = {
-        x: p.winX + (anchor.left + anchor.width / 2) * scale,
-        y: p.winY + (anchor.top + anchor.height / 2) * scale,
-      };
-      const nextGaze = gazeCellYDown(
-        centerPhys,
-        { x: p.screenX, y: p.screenY },
-        scale,
-        pet.spriteVersionNumber,
-      );
-      const prevGaze = state.currentGazeCell;
-      const changed =
-        (prevGaze === null) !== (nextGaze === null) ||
-        (prevGaze && nextGaze && (prevGaze.row !== nextGaze.row || prevGaze.col !== nextGaze.col));
-      if (changed) {
-        state.currentGazeCell = nextGaze;
-        refreshAnimationLoop(false);
-      }
-    } else if (state.currentGazeCell !== null) {
-      state.currentGazeCell = null;
+    const nextGaze = evaluateGazeAt(p.screenX, p.screenY, p.winX, p.winY, scale);
+    const prevGaze = state.currentGazeCell;
+    const changed =
+      (prevGaze === null) !== (nextGaze === null) ||
+      (prevGaze && nextGaze && (prevGaze.row !== nextGaze.row || prevGaze.col !== nextGaze.col));
+    if (changed) {
+      state.currentGazeCell = nextGaze;
       refreshAnimationLoop(false);
     }
   });
 
   await listen('whale://outside-click', () => {
+    if (
+      state.isPickingFiles ||
+      state.isCapturingAppshot ||
+      performance.now() < state.suppressOutsideClickUntil
+    ) {
+      return;
+    }
     let changed = false;
     if (state.isContextMenuOpen) {
       state.isContextMenuOpen = false;
@@ -1968,6 +2684,7 @@ async function bindTauriEvents() {
       if (wasHiddenBeforeHotkey) {
         state.isVisible = true;
         state.lastRectPayloadKey = '';
+        state.lastDrawnSpriteKey = '';
         invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
       }
       triggerTransientAnimation('waving', 1300);
@@ -2002,6 +2719,7 @@ async function bindTauriEvents() {
         cleanupOnHide();
       } else {
         state.lastRectPayloadKey = '';
+        state.lastDrawnSpriteKey = '';
       }
       renderAll();
       if (state.isVisible) {
@@ -2018,6 +2736,7 @@ async function bindTauriEvents() {
         if (!state.isVisible) {
           state.isVisible = true;
           state.lastRectPayloadKey = '';
+          state.lastDrawnSpriteKey = '';
           invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
         }
         openQuickChat();
@@ -2026,6 +2745,7 @@ async function bindTauriEvents() {
         if (!state.isVisible) {
           state.isVisible = true;
           state.lastRectPayloadKey = '';
+          state.lastDrawnSpriteKey = '';
         }
         unstashFromEdge();
         renderAll();
@@ -2061,10 +2781,88 @@ async function bindTauriEvents() {
     const p = event.payload || {};
     triggerTransientAnimation(p.state, p.durationMs);
   });
+
+  await listen('whale://power-state', (event) => {
+    const p = event.payload || {};
+    const nextPaused = Boolean(p.paused);
+    const nextLpm = Boolean(p.lowPowerMode);
+    const changed = nextPaused !== state.powerPaused || nextLpm !== state.lowPowerMode;
+    state.powerPaused = nextPaused;
+    state.lowPowerMode = nextLpm;
+    if (!changed) return;
+
+    if (state.lowPowerMode) {
+      state.currentGazeCell = null;
+    }
+    if (isPowerPaused()) {
+      stopFrameTimer();
+      el.petCanvasWrap.classList.remove('floating');
+      syncRelativeTimeTimer();
+    } else {
+      if (state.isActivityStackOpen && state.isVisible) {
+        renderActivityStack();
+      }
+      syncRelativeTimeTimer();
+      if (!state.lowPowerMode) {
+        reevaluateGazeFromLastCursor();
+      }
+      refreshAnimationLoop(true);
+    }
+    scheduleInteractiveRectsReport();
+  });
+
+  await listen('whale://monitors-changed', (event) => {
+    const info = event.payload;
+    if (!info || !Array.isArray(info.monitors) || info.monitors.length === 0) return;
+    state.monitorsInfo = info;
+    if (Number.isFinite(info.scaleFactor) && info.scaleFactor > 0) {
+      state.currentScaleFactor = info.scaleFactor;
+    }
+    if (
+      Number.isFinite(info.winX) &&
+      Number.isFinite(info.winY) &&
+      !state.isDragging &&
+      state.throwRafId === null &&
+      state.unstashRafId === null
+    ) {
+      state.winPosPhys = { x: info.winX, y: info.winY };
+    }
+    state.lastDrawnSpriteKey = '';
+
+    if (!state.isDragging && state.throwRafId === null && state.unstashRafId === null) {
+      const mon = activeMonitor();
+      if (mon && state.capabilities.absolutePosition) {
+        updateQuadrantLayout();
+        if (state.settings.stashedEdge && !state.settings.pureMiniMode) {
+          const pos = stashedOriginPhysical(
+            state.winPosPhys,
+            state.settings.stashedEdge,
+            mon,
+            state.settings,
+            state.expandsUpward,
+          );
+          const rx = Math.round(pos.x);
+          const ry = Math.round(pos.y);
+          if (rx !== Math.round(state.winPosPhys.x) || ry !== Math.round(state.winPosPhys.y)) {
+            applyWindowPosition(rx, ry);
+          }
+        } else {
+          clampToCurrentMonitor();
+        }
+      }
+    }
+
+    if (state.isVisible && !state.settings.pureMiniMode) {
+      refreshAnimationLoop(true);
+    }
+    scheduleInteractiveRectsReport();
+  });
 }
 
 async function bootstrap() {
+  warmUpAudioOnGesture();
   bindDomEvents();
+  watchDevicePixelRatio();
   await bindTauriEvents();
 
   const data = await invoke('get_bootstrap_state').catch(() => null);
@@ -2083,19 +2881,35 @@ async function bootstrap() {
         state.winPosPhys = { x: data.monitors.winX, y: data.monitors.winY };
       }
     }
-    if (data.snapshot) applyBridgeState(data.snapshot);
+    if (data.snapshot) applyBridgeState(data.snapshot, { isBootstrap: true });
   }
 
   renderAll();
   await restoreInitialPlacement();
-  if (data && data.welcomeJustShown && state.isVisible) {
-    state.isActivityStackOpen = true;
-    syncRelativeTimeTimer();
+
+  const welcomeJustShown = Boolean(data && data.welcomeJustShown);
+  const shouldReveal =
+    state.settings.visibilityMode === 'always' ||
+    welcomeJustShown ||
+    (state.bridge.pendingApprovals.length > 0 && state.settings.visibilityMode !== 'hidden');
+
+  if (shouldReveal) {
+    state.isVisible = true;
+    state.lastRectPayloadKey = '';
+    state.lastDrawnSpriteKey = '';
+    if (welcomeJustShown || state.bridge.pendingApprovals.length > 0) {
+      state.isActivityStackOpen = true;
+      syncRelativeTimeTimer();
+    }
+    renderAll();
+    await invoke('set_overlay_visible', { visible: true, persistHiddenMode: false }).catch(() => {});
+  } else {
+    renderAll();
   }
-  renderAll();
+
   scheduleInteractiveRectsReport();
 
-  if (data && data.welcomeJustShown && state.isVisible) {
+  if (welcomeJustShown && state.isVisible) {
     triggerTransientAnimation('waving', 2000);
   } else if (state.isVisible && !state.settings.pureMiniMode) {
     triggerTransientAnimation('waving', 1300);

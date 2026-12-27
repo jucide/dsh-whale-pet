@@ -45,7 +45,20 @@ impl SingleInstanceLock {
         }
 
         let file = opts.open(&lock_path).ok()?;
-        file.try_lock_exclusive().ok()?;
+        let mut locked = false;
+        // Bounded retry backoff (up to 10 × 50ms = 500ms) to ride out fast restart teardown.
+        for attempt in 0..10u8 {
+            if file.try_lock_exclusive().is_ok() {
+                locked = true;
+                break;
+            }
+            if attempt < 9 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if !locked {
+            return None;
+        }
         set_file_private(&lock_path);
         Some(Self { file })
     }
@@ -86,7 +99,7 @@ where
             .name("whale-parent-watchdog".to_string())
             .spawn(move || unsafe {
                 use windows_sys::Win32::Foundation::{
-                    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER,
+                    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
                 };
                 use windows_sys::Win32::System::Threading::{
                     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
@@ -105,9 +118,16 @@ where
                     }
                     return;
                 }
-                let _ = WaitForSingleObject(handle, INFINITE);
+                let res = WaitForSingleObject(handle, INFINITE);
                 let _ = CloseHandle(handle);
-                on_parent_exit();
+                if res == WAIT_OBJECT_0 {
+                    on_parent_exit();
+                } else {
+                    eprintln!(
+                        "[WhalePet] WaitForSingleObject({}) returned {:#x}; watchdog aborted",
+                        parent_pid, res
+                    );
+                }
             })
             .ok();
     }
@@ -115,6 +135,26 @@ where
     #[cfg(not(windows))]
     {
         let _ = (parent_pid, on_parent_exit);
+    }
+}
+
+/// Thread-safe Win32 physical cursor query with zero main-thread round-trips.
+pub fn cursor_position_physical() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -131,6 +171,140 @@ pub fn is_mouse_button_pressed() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Returns `true` when Windows Battery Saver / Energy Saver is active.
+pub fn is_battery_saver_active() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetSystemPowerStatus(&mut status) };
+        ok != 0 && (status.SystemStatusFlag & 1) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Ensures `WS_EX_TOOLWINDOW`, clears `WS_EX_APPWINDOW`, and toggles `WS_EX_NOACTIVATE`.
+pub fn configure_overlay_window_styles(hwnd: *mut core::ffi::c_void, no_activate: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        #[cfg(target_pointer_width = "64")]
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW as get_ex_style, SetWindowLongPtrW as set_ex_style,
+        };
+        #[cfg(target_pointer_width = "32")]
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW as get_ex_style, SetWindowLongW as set_ex_style,
+        };
+
+        if hwnd.is_null() {
+            return;
+        }
+        let h: HWND = hwnd;
+        unsafe {
+            let ex = get_ex_style(h, GWL_EXSTYLE) as isize;
+            let mut next = (ex | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
+            if no_activate {
+                next |= WS_EX_NOACTIVATE as isize;
+            } else {
+                next &= !(WS_EX_NOACTIVATE as isize);
+            }
+            if next != ex {
+                let _ = set_ex_style(h, GWL_EXSTYLE, next as _);
+                let _ = SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, no_activate);
+    }
+}
+
+/// Shows the overlay window topmost without stealing foreground focus.
+pub fn show_window_no_activate(hwnd: *mut core::ffi::c_void) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SW_SHOWNOACTIVATE,
+        };
+        if hwnd.is_null() {
+            return;
+        }
+        let h: HWND = hwnd;
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
+}
+
+pub fn get_foreground_window() -> isize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        unsafe { GetForegroundWindow() as isize }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub fn restore_foreground_window(hwnd: isize) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SetForegroundWindow};
+        if hwnd == 0 {
+            return;
+        }
+        let h: HWND = hwnd as HWND;
+        unsafe {
+            if IsWindowVisible(h) != 0 {
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
     }
 }
 
@@ -184,25 +358,92 @@ pub fn open_dsh_scheme() -> bool {
 
     #[cfg(windows)]
     {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         const SW_SHOWNORMAL: i32 = 1;
         let verb = to_wide_null("open");
         let target = to_wide_null("dsh://open");
-        let result = unsafe {
-            ShellExecuteW(
+        unsafe {
+            let hr = CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as _,
+            );
+            let com_initialized = hr >= 0;
+            let result = ShellExecuteW(
                 std::ptr::null_mut(),
                 verb.as_ptr(),
                 target.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
-            )
-        };
-        return (result as usize) > 32;
+            );
+            if com_initialized {
+                CoUninitialize();
+            }
+            return (result as usize) > 32;
+        }
     }
 
     #[cfg(not(windows))]
     {
+        false
+    }
+}
+
+/// Fallback when `dsh://` scheme isn't registered: locates a visible top-level window
+/// owned by `pid`, restores it if minimized, and brings it to the foreground.
+pub fn focus_process_window(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+            ShowWindow, SW_RESTORE,
+        };
+
+        if pid <= 4 {
+            return false;
+        }
+
+        struct SearchCtx {
+            target_pid: u32,
+            found: HWND,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut SearchCtx);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut win_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == ctx.target_pid {
+                ctx.found = hwnd;
+                return 0;
+            }
+            1
+        }
+
+        let mut ctx = SearchCtx {
+            target_pid: pid,
+            found: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), (&mut ctx as *mut SearchCtx) as LPARAM);
+            if ctx.found.is_null() {
+                return false;
+            }
+            if IsIconic(ctx.found) != 0 {
+                let _ = ShowWindow(ctx.found, SW_RESTORE);
+            }
+            SetForegroundWindow(ctx.found) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
         false
     }
 }
@@ -371,11 +612,12 @@ if ([string]::IsNullOrWhiteSpace($outPath)) { exit 2 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 try {
-  Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class WhaleDpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
-  [WhaleDpi]::SetProcessDPIAware() | Out-Null
+  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WhaleDpi { [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value); [DllImport("user32.dll")] private static extern bool SetProcessDPIAware(); public static void Enable() { try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {} try { SetProcessDPIAware(); } catch {} } }'
+  [WhaleDpi]::Enable()
 } catch {}
 $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
 $form = New-Object System.Windows.Forms.Form
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Bounds = $bounds
@@ -385,6 +627,9 @@ $form.BackColor = [System.Drawing.Color]::Black
 $form.Cursor = [System.Windows.Forms.Cursors]::Cross
 $form.ShowInTaskbar = $false
 $form.KeyPreview = $true
+$form.Add_Shown({
+  $form.Bounds = $bounds
+})
 $script:dragStart = [System.Drawing.Point]::Empty
 $script:dragEnd = [System.Drawing.Point]::Empty
 $script:dragging = $false

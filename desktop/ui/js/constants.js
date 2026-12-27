@@ -87,9 +87,13 @@ export const DEFAULT_SETTINGS = Object.freeze({
 const VALID_VISIBILITY = new Set(['always', 'on-demand', 'hidden']);
 const VALID_EDGES = new Set(['left', 'right']);
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'heic', 'bmp']);
+const FORBIDDEN_POSITION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function toFiniteNumber(value) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+  if (value === null || value === undefined || typeof value === 'boolean') {
+    return Number.NaN;
+  }
+  if (typeof value === 'string' && value.trim() === '') {
     return Number.NaN;
   }
   return Number(value);
@@ -105,7 +109,7 @@ function normalizePositions(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
   for (const [key, pos] of Object.entries(raw)) {
-    if (!key || !pos || typeof pos !== 'object') continue;
+    if (!key || FORBIDDEN_POSITION_KEYS.has(key) || !pos || typeof pos !== 'object') continue;
     const cx = toFiniteNumber(pos.centerX);
     const cy = toFiniteNumber(pos.centerY);
     if (Number.isFinite(cx) && Number.isFinite(cy)) {

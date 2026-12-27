@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
 import shutil
 import struct
@@ -834,7 +835,7 @@ def extract_rust_commands_and_params(rust_stripped: str) -> dict[str, tuple[set[
                 continue
             ident = lhs.strip().removeprefix("mut ").strip()
             ident = ident.rsplit(None, 1)[-1] if ident else ""
-            if not ident or ident.startswith("_"):
+            if not ident or ident == "_":
                 continue
             js_key = ident.removeprefix("r#") if keep_snake else snake_to_camel(ident)
             if _is_optional_rust_type(rhs):
@@ -959,7 +960,12 @@ def main() -> int:
     csp_map = parse_csp_directives(csp) if isinstance(csp, str) else {}
     default_vals = csp_map.get("default-src", [])
     script_vals = csp_map.get("script-src", [])
+    style_vals = csp_map.get("style-src", [])
+    img_vals = csp_map.get("img-src", [])
     connect_vals = csp_map.get("connect-src", [])
+    object_vals = csp_map.get("object-src", [])
+    base_uri_vals = csp_map.get("base-uri", [])
+    form_action_vals = csp_map.get("form-action", [])
     connect_exact_ok = (
         set(connect_vals) == {"ipc:", "http://ipc.localhost"}
         or connect_vals == ["'none'"]
@@ -968,14 +974,22 @@ def main() -> int:
         tok == "*" or tok.startswith("https:") or (tok.startswith("http:") and tok != "http://ipc.localhost")
         for tok in connect_vals
     )
+    no_unsafe_csp = isinstance(csp, str) and "'unsafe-inline'" not in csp and "'unsafe-eval'" not in csp
+    img_ok = bool(img_vals) and set(img_vals) <= {"'self'", "data:", "blob:"}
     check(
-        "tauri.conf.json locks down CSP (default-src/script-src 'self', restricted connect-src)",
+        "tauri.conf.json locks down CSP (self-only script/style, restricted img/connect, no unsafe-*)",
         isinstance(csp, str)
+        and no_unsafe_csp
         and default_vals == ["'self'"]
         and script_vals == ["'self'"]
+        and style_vals == ["'self'"]
+        and img_ok
+        and object_vals == ["'none'"]
+        and base_uri_vals == ["'none'"]
+        and form_action_vals == ["'none'"]
         and connect_exact_ok
         and connect_no_broad,
-        f"default-src={default_vals}, script-src={script_vals}, connect-src={connect_vals}",
+        f"default-src={default_vals}, script-src={script_vals}, style-src={style_vals}, img-src={img_vals}, connect-src={connect_vals}",
     )
 
     windows = tauri_conf.get("app", {}).get("windows", [])
@@ -984,8 +998,9 @@ def main() -> int:
         len(windows) == 1 and windows[0].get("label") == "main",
     )
     main_win = windows[0] if windows else {}
+    browser_args = str(main_win.get("additionalBrowserArgs", ""))
     check(
-        "main window is 400x580 transparent frameless shadowless alwaysOnTop skipTaskbar dragDropEnabled",
+        "main window is 400x580 transparent frameless shadowless alwaysOnTop skipTaskbar hidden/no-focus startup",
         main_win.get("width") == 400
         and main_win.get("height") == 580
         and main_win.get("transparent") is True
@@ -993,7 +1008,11 @@ def main() -> int:
         and main_win.get("shadow") is False
         and main_win.get("alwaysOnTop") is True
         and main_win.get("skipTaskbar") is True
-        and main_win.get("dragDropEnabled") is True,
+        and main_win.get("dragDropEnabled") is True
+        and main_win.get("visible") is False
+        and main_win.get("focus") is False
+        and "--autoplay-policy=no-user-gesture-required" in browser_args
+        and "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection" in browser_args,
     )
     icons = tauri_conf.get("bundle", {}).get("icon", [])
     missing_icons = [ic for ic in icons if not (TAURI_DIR / ic).is_file()]
@@ -1004,17 +1023,17 @@ def main() -> int:
     )
 
     cap = json.loads((TAURI_DIR / "capabilities" / "default.json").read_text(encoding="utf-8"))
-    allowed_perms = {"core:default", "core:event:default", "core:window:allow-start-dragging"}
+    allowed_perms = {"core:event:default", "core:event:allow-listen", "core:event:allow-unlisten"}
     cap_perms = cap.get("permissions", [])
     cap_perms_ok = (
         isinstance(cap_perms, list)
+        and len(cap_perms) >= 1
         and all(isinstance(p, str) for p in cap_perms)
         and set(cap_perms) <= allowed_perms
-        and "core:default" in cap_perms
-        and "core:window:allow-start-dragging" in cap_perms
+        and "core:event:default" in cap_perms
     )
     check(
-        "capabilities/default.json covers ['main', 'settings'] with allowlisted minimal perms",
+        "capabilities/default.json covers ['main', 'settings'] with minimal event-only permissions",
         set(cap.get("windows", [])) == {"main", "settings"} and cap_perms_ok,
         f"perms={cap_perms}",
     )
@@ -1024,18 +1043,32 @@ def main() -> int:
         ok, detail = check_png_rgba_header(SPRITES_DIR / sprite_name, 1536, 3536)
         check(f"Built-in V3 spritesheet {sprite_name} is 1536x3536 8-bit RGBA", ok, detail)
 
-    # Cross-file version parity
+    # Cross-file version parity (+ macOS Info.plist + release-checksums.json schema/hex)
     pkg_data = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     checksums_data = json.loads((ROOT / "lib" / "release-checksums.json").read_text(encoding="utf-8"))
     pkg_ver = pkg_data.get("version")
     cargo_ver = cargo_data.get("package", {}).get("version")
     tauri_ver = tauri_conf.get("version")
+    plist_path = ROOT / "native" / "dist" / "WhalePet.app" / "Contents" / "Info.plist"
+    plist_ver = None
+    if plist_path.is_file():
+        with plist_path.open("rb") as pf:
+            plist_ver = plistlib.load(pf).get("CFBundleShortVersionString")
     releases = checksums_data.get("releases", {})
+    schema_ok = checksums_data.get("schemaVersion") == 1
     has_checksum_key = isinstance(releases, dict) and pkg_ver in releases and isinstance(releases[pkg_ver], dict)
+    digests_ok = has_checksum_key and all(
+        isinstance(k, str) and isinstance(v, str) and bool(re.fullmatch(r"[0-9a-f]{64}", v))
+        for k, v in releases[pkg_ver].items()
+    )
     check(
-        "Version parity across package.json, Cargo.toml, tauri.conf.json & release-checksums.json",
-        bool(pkg_ver) and pkg_ver == cargo_ver == tauri_ver and has_checksum_key,
-        f"pkg={pkg_ver}, cargo={cargo_ver}, tauri={tauri_ver}, checksums_key={has_checksum_key}",
+        "Version parity across package.json, Cargo.toml, tauri.conf.json, Info.plist & release-checksums.json",
+        bool(pkg_ver)
+        and pkg_ver == cargo_ver == tauri_ver == plist_ver
+        and schema_ok
+        and has_checksum_key
+        and digests_ok,
+        f"pkg={pkg_ver}, cargo={cargo_ver}, tauri={tauri_ver}, plist={plist_ver}, schema={checksums_data.get('schemaVersion')}, digests_ok={digests_ok}",
     )
 
     print("\n== 2. Frontend <-> Rust IPC Command, Arg Keys & Event Cross-Reference ==")
@@ -1113,8 +1146,8 @@ def main() -> int:
 
     check(
         "All frontend listen('whale://...') events are emitted by Rust",
-        len(js_listened) == 9 and not missing_events,
-        f"{len(js_listened)}/9" if not missing_events else f"missing={missing_events}",
+        len(js_listened) == 11 and not missing_events,
+        f"{len(js_listened)}/11" if not missing_events else f"missing={missing_events}",
     )
     check(
         "No Rust whale:// events are unsubscribed on frontend",
@@ -1223,6 +1256,30 @@ def main() -> int:
         f"{total_imports} imports" if not missing_imports else f"missing/escaped={missing_imports}",
     )
 
+    # HTML id vs document.getElementById cross-check + DOM XSS sink ban
+    for html_name, js_name in (("index.html", "overlay-app.js"), ("settings.html", "settings-app.js")):
+        html_raw = re.sub(r"<!--.*?-->", "", (UI_DIR / html_name).read_text(encoding="utf-8"), flags=re.S)
+        html_ids = set(re.findall(r"""\bid\s*=\s*["']([^"']+)["']""", html_raw))
+        js_src = js_stripped_by_file[UI_JS_DIR / js_name]
+        queried_ids = set(re.findall(r"""\bdocument\.getElementById\s*\(\s*['"]([^'"]+)['"]\s*\)""", js_src))
+        missing_ids = sorted(queried_ids - html_ids)
+        check(
+            f"{js_name} getElementById() references all exist in {html_name}",
+            bool(queried_ids) and not missing_ids,
+            f"{len(queried_ids)} ids" if not missing_ids else f"missing={missing_ids}",
+        )
+
+    unsafe_dom_hits: list[str] = []
+    for jf, stripped_src in js_stripped_by_file.items():
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
+            if re.search(rf"\b{sink}\b", stripped_src):
+                unsafe_dom_hits.append(f"{jf.name}:{sink}")
+    check(
+        "desktop/ui/js/*.js contains zero innerHTML/outerHTML/insertAdjacentHTML sinks",
+        not unsafe_dom_hits,
+        "clean" if not unsafe_dom_hits else f"found={unsafe_dom_hits}",
+    )
+
     print("\n== 5. GitHub Actions CI Workflow Checks ==")
     wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
     linux_wf_leftovers = [
@@ -1243,15 +1300,20 @@ def main() -> int:
         not linux_wf_leftovers,
         "clean" if not linux_wf_leftovers else f"found={linux_wf_leftovers}",
     )
+    setup_python_matches = re.findall(r"actions/setup-python@v\d+", wf_text)
     check(
-        "Workflow defines concurrency, setup-python, and version parity check",
+        "Workflow defines concurrency, setup-python, macOS test job, and release parity guards",
         all(k in wf_text for k in (
             "concurrency:",
             "cancel-in-progress:",
-            "actions/setup-python@v5",
+            "test-macos:",
+            "macos-14",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
             "Verify release tag and manifest version parity",
+            "release-checksums.json",
         ))
-        and wf_text.count("actions/setup-python@v5") >= 2,
+        and len(setup_python_matches) >= 2,
     )
     check(
         "Workflow builds windows-latest and publishes SHA256SUMS.txt",

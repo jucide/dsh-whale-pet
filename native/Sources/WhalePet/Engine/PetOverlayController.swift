@@ -206,16 +206,29 @@ final class PetOverlayController: ObservableObject {
     let bridge: DshBridge
     let spritePresenter = SpriteFramePresenter()
 
+    // Non-@Published backing store for window placement so dragging/throwing never triggers SwiftUI rebuilds!
+    private var livePositionsByDisplay: [String: DisplayPosition] = [:]
+    private var liveLastDisplayKey: String? = nil
+
     @Published var settings: PetSettings {
         didSet {
+            guard oldValue != settings else { return }
             if !suppressSettingsSave {
                 scheduleDebouncedSettingsSave()
             }
             if settings.pureMiniMode && settings.stashedEdge != nil {
                 settings.stashedEdge = nil
+                return
             }
-            if (oldValue.mascotWidthPx != settings.mascotWidthPx || oldValue.pureMiniMode != settings.pureMiniMode) && settings.stashedEdge == nil {
-                clampPanelToVisibleScreen()
+            if !settings.edgeStashEnabled && settings.stashedEdge != nil {
+                unstashFromEdge()
+            }
+            if oldValue.mascotWidthPx != settings.mascotWidthPx || oldValue.pureMiniMode != settings.pureMiniMode {
+                if let edge = settings.stashedEdge {
+                    snapStashedEdgeToCurrentScreen(edge)
+                } else {
+                    clampPanelToVisibleScreen()
+                }
             }
             if !settings.autoHidePillWhenFar && isPointerNearPet {
                 isPointerNearPet = false
@@ -236,7 +249,19 @@ final class PetOverlayController: ObservableObject {
     }
 
     var activeOverrideState: PetAnimationState? = nil
-    var isHoveringPet: Bool = false
+    var isHoveringPet: Bool = false {
+        didSet {
+            guard oldValue != isHoveringPet else { return }
+            if isHoveringPet {
+                hoverJumpExpired = false
+                scheduleHoverJumpLimitTimerIfNeeded()
+            } else {
+                hoverJumpLimitTimer?.invalidate()
+                hoverJumpLimitTimer = nil
+                hoverJumpExpired = false
+            }
+        }
+    }
     @Published var isDragging: Bool = false
     @Published var isPointerNearPet: Bool = false
     @Published var isFileDropTargeted: Bool = false
@@ -247,8 +272,11 @@ final class PetOverlayController: ObservableObject {
     private var lastMouseMovedTime: TimeInterval = 0
     private var mouseBurstTimer: Timer?
     private var celebrationLimitTimer: Timer?
+    private var hoverJumpLimitTimer: Timer?
+    private var hoverJumpExpired: Bool = false
     private var celebrationExpired: Bool = false
     private var lastCelebrationState: PetAnimationState? = nil
+    private var quickChatNoticeWorkItem: DispatchWorkItem?
 
     @Published var isContextMenuOpen: Bool = false {
         didSet {
@@ -270,6 +298,8 @@ final class PetOverlayController: ObservableObject {
     @Published var quickChatAttachments: [QuickChatAttachment] = []
     @Published var quickChatSending: Bool = false
     @Published var quickChatError: String? = nil
+    @Published var quickChatNotice: String? = nil
+    @Published var quickChatFocusToken: Int = 0
     @Published var isOverlayVisible: Bool = true
     @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
 
@@ -293,12 +323,20 @@ final class PetOverlayController: ObservableObject {
     private var powerStateObserver: NSObjectProtocol?
     private var sleepObservers: [NSObjectProtocol] = []
     private var lockObservers: [NSObjectProtocol] = []
-    private var isScreenAsleep: Bool = false
+
+    // Separate sleep/lock/session/occlusion flags so Dark Wake never resumes while display is asleep!
+    private var isDisplayAsleep: Bool = false
+    private var isSystemAsleep: Bool = false
+    private var isSessionInactive: Bool = false
     private var isScreenLocked: Bool = false
     private var isPanelOccluded: Bool = false
 
+    private var isDeviceInactiveOrLocked: Bool {
+        isDisplayAsleep || isSystemAsleep || isSessionInactive || isScreenLocked
+    }
+
     private var isPowerPaused: Bool {
-        isScreenAsleep || isScreenLocked || isPanelOccluded
+        isDeviceInactiveOrLocked || isPanelOccluded
     }
 
     private var frameSequence: [SpriteFrameSpec] = []
@@ -306,15 +344,19 @@ final class PetOverlayController: ObservableObject {
     private var currentLoopKey: String = ""
     private var currentGazeCell: (row: Int, col: Int)? = nil
 
+    private var isTrackingPointer: Bool = false
+    private var dismissedContextMenuOnMouseDown: Bool = false
     private var dragStartMouseScreen: CGPoint = .zero
     private var dragStartPanelOrigin: CGPoint = .zero
     private var dragSamples: [(t: TimeInterval, pt: CGPoint)] = []
+    private var momentumOrigin: CGPoint = .zero
     private var momentumVX: CGFloat = 0
     private var momentumVY: CGFloat = 0
     private var momentumStartTime: TimeInterval = 0
     private var lastMomentumTickTime: TimeInterval = 0
     private var didMoveDuringDrag: Bool = false
     private var suppressSettingsSave: Bool = false
+    private var isReconcilingVisibility: Bool = false
     private var isCapturingAppshot: Bool = false
     private var isPickingAttachmentFile: Bool = false
 
@@ -328,40 +370,59 @@ final class PetOverlayController: ObservableObject {
     init(catalog: SpriteCatalog, bridge: DshBridge) {
         self.catalog = catalog
         self.bridge = bridge
-        self.settings = PetSettings.load()
+        let loaded = PetSettings.load()
+        self.livePositionsByDisplay = loaded.positionsByDisplay
+        self.liveLastDisplayKey = loaded.lastDisplayKey
+        self.settings = loaded
         wireCallbacks()
+    }
+
+    private func settingsSnapshotForPersistence() -> PetSettings {
+        var copy = settings
+        copy.positionsByDisplay = livePositionsByDisplay
+        copy.lastDisplayKey = liveLastDisplayKey
+        copy.sanitize()
+        return copy
     }
 
     private func wireCallbacks() {
         bridge.onStatusEscalation = { [weak self] status, _ in
             guard let self else { return }
+            guard self.settings.visibilityMode != .hidden, !self.isDeviceInactiveOrLocked else { return }
             if self.settings.stashedEdge != nil && (status == .waiting || status == .failed) {
                 self.unstashFromEdge()
             }
             if self.settings.visibilityMode == .onDemand && !self.isOverlayVisible {
                 self.showOverlay(wave: false)
             }
+            guard self.isOverlayVisible else { return }
             self.playSound(for: status)
             if status == .review || status == .failed {
                 self.resetCelebrationWindow(for: status == .review ? .review : .failed)
             }
-            if status == .review || status == .waiting {
-                self.isActivityStackOpen = true
+            if (status == .review || status == .waiting) && !self.isQuickChatOpen {
+                if !self.isActivityStackOpen {
+                    self.isActivityStackOpen = true
+                }
             }
             self.refreshAnimationLoop(force: false)
         }
 
         bridge.onPendingApprovalArrived = { [weak self] _ in
             guard let self else { return }
+            guard self.settings.visibilityMode != .hidden, !self.isDeviceInactiveOrLocked else { return }
             if self.settings.stashedEdge != nil {
                 self.unstashFromEdge()
             }
-            if !self.isOverlayVisible {
+            if self.settings.visibilityMode == .onDemand && !self.isOverlayVisible {
                 self.showOverlay(wave: false)
             }
+            guard self.isOverlayVisible else { return }
             self.playSound(for: .waiting)
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                self.isActivityStackOpen = true
+            if !self.isQuickChatOpen && !self.isActivityStackOpen {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                    self.isActivityStackOpen = true
+                }
             }
             self.refreshAnimationLoop(force: true)
         }
@@ -372,30 +433,43 @@ final class PetOverlayController: ObservableObject {
     }
 
     func start() {
-        createOverlayPanel()
+        let shouldShowWelcome = settings.showWelcomeOnFirstRun && !settings.hasSeenWelcome && settings.visibilityMode != .hidden
+        let initialVisible = (settings.visibilityMode == .always) || shouldShowWelcome
+        isOverlayVisible = initialVisible
+
+        createOverlayPanel(showInitially: initialVisible)
         hotkeyManager.registerOptionShiftSpace { [weak self] in
             self?.handleGlobalHotkey()
         }
-        startMouseTrackingAndGlobalMonitors()
         observeScreenChanges()
         observeDisplaySleep()
 
-        if settings.showWelcomeOnFirstRun && !settings.hasSeenWelcome {
+        if shouldShowWelcome {
             let name = currentPet?.displayName ?? "深海小鲸娘"
             bridge.injectWelcomeCard(petName: name)
             settings.hasSeenWelcome = true
             isActivityStackOpen = true
-            triggerTransientAnimation(.waving, duration: 2.0)
-        } else {
+            if initialVisible {
+                triggerTransientAnimation(.waving, duration: 2.0)
+            }
+        } else if initialVisible {
             triggerTransientAnimation(.waving, duration: 1.4)
         }
 
-        reconcileVisibility()
+        applyPowerPauseState()
         refreshAnimationLoop(force: true)
     }
 
-    private func createOverlayPanel() {
-        let screen = NSScreen.main ?? NSScreen.screens.first
+    private func preferredStartupScreen() -> NSScreen? {
+        if let savedKey = liveLastDisplayKey,
+           let matched = NSScreen.screens.first(where: { displayKey(for: $0) == savedKey }) {
+            return matched
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func createOverlayPanel(showInitially: Bool) {
+        let screen = preferredStartupScreen()
         let workArea = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = restoredPanelOrigin(for: screen, workArea: workArea)
 
@@ -419,7 +493,13 @@ final class PetOverlayController: ObservableObject {
             }
             clampPanelToVisibleScreen()
         }
-        panel.orderFrontRegardless()
+
+        if showInitially {
+            panel.orderFrontRegardless()
+        } else {
+            panel.ignoresMouseEvents = true
+            panel.orderOut(nil)
+        }
 
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification,
@@ -441,10 +521,12 @@ final class PetOverlayController: ObservableObject {
         cancelActiveDragIfNeeded()
         flushPendingSettingsSave()
         hotkeyManager.unregister()
+        quickChatNoticeWorkItem?.cancel(); quickChatNoticeWorkItem = nil
         frameTimer?.invalidate(); frameTimer = nil
         momentumTimer?.invalidate(); momentumTimer = nil
         overrideResetTimer?.invalidate(); overrideResetTimer = nil
         celebrationLimitTimer?.invalidate(); celebrationLimitTimer = nil
+        hoverJumpLimitTimer?.invalidate(); hoverJumpLimitTimer = nil
         detachMouseMonitors()
         if let obs = screenChangeObserver { NotificationCenter.default.removeObserver(obs); screenChangeObserver = nil }
         if let obs = occlusionObserver { NotificationCenter.default.removeObserver(obs); occlusionObserver = nil }
@@ -456,14 +538,28 @@ final class PetOverlayController: ObservableObject {
         let dnc = DistributedNotificationCenter.default()
         for obs in lockObservers { dnc.removeObserver(obs) }
         lockObservers.removeAll()
+
+        bridge.onStatusEscalation = nil
+        bridge.onPendingApprovalArrived = nil
+        bridge.onNewSessionWave = nil
+
+        settingsWindow?.contentViewController = nil
+        settingsWindow?.orderOut(nil)
+        settingsWindow = nil
+
+        panel?.onEscapeKey = nil
+        panel?.contentView = nil
+        panel?.orderOut(nil)
+        panel = nil
     }
 
     private func scheduleDebouncedSettingsSave() {
         settingsSaveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                self?.settingsSaveWorkItem = nil
-                self?.settings.save()
+                guard let self else { return }
+                self.settingsSaveWorkItem = nil
+                self.settingsSnapshotForPersistence().saveAsync()
             }
         }
         settingsSaveWorkItem = item
@@ -474,8 +570,8 @@ final class PetOverlayController: ObservableObject {
         if let item = settingsSaveWorkItem {
             item.cancel()
             settingsSaveWorkItem = nil
-            settings.save()
         }
+        settingsSnapshotForPersistence().save()
     }
 
     private func observeScreenChanges() {
@@ -497,40 +593,50 @@ final class PetOverlayController: ObservableObject {
 
     private func observeDisplaySleep() {
         let nc = NSWorkspace.shared.notificationCenter
-        let onSleep: @Sendable (Notification) -> Void = { [weak self] _ in
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.isScreenAsleep = true
+                self.isDisplayAsleep = true
                 self.applyPowerPauseState()
             }
-        }
-        let onWake: @Sendable (Notification) -> Void = { [weak self] _ in
+        })
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.isScreenAsleep = false
+                self.isDisplayAsleep = false
                 self.applyPowerPauseState()
             }
-        }
-        let onSessionResign: @Sendable (Notification) -> Void = { [weak self] _ in
+        })
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.isScreenLocked = true
+                self.isSystemAsleep = true
                 self.applyPowerPauseState()
             }
-        }
-        let onSessionActive: @Sendable (Notification) -> Void = { [weak self] _ in
+        })
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.isScreenLocked = false
+                self.isSystemAsleep = false
+                // Do not wake UI during Dark Wake / Power Nap while display remains asleep!
+                self.isDisplayAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
                 self.applyPowerPauseState()
             }
-        }
-        sleepObservers.append(nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: onSleep))
-        sleepObservers.append(nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: onSleep))
-        sleepObservers.append(nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main, using: onWake))
-        sleepObservers.append(nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: onWake))
-        sleepObservers.append(nc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: onSessionResign))
-        sleepObservers.append(nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main, using: onSessionActive))
+        })
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSessionInactive = true
+                self.applyPowerPauseState()
+            }
+        })
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSessionInactive = false
+                self.applyPowerPauseState()
+            }
+        })
 
         let dnc = DistributedNotificationCenter.default()
         lockObservers.append(dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
@@ -555,20 +661,25 @@ final class PetOverlayController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+                let nextLPM = ProcessInfo.processInfo.isLowPowerModeEnabled
+                if self.isLowPowerMode != nextLPM {
+                    self.isLowPowerMode = nextLPM
+                }
                 self.applyPowerPauseState()
             }
         }
-        bridge.setPowerState(paused: isScreenAsleep || isScreenLocked, lowPowerMode: isLowPowerMode)
+        bridge.setPowerState(paused: isDeviceInactiveOrLocked || (settings.visibilityMode == .hidden), lowPowerMode: isLowPowerMode)
     }
 
     private func cancelActiveDragIfNeeded() {
-        let wasDragging = isDragging
-        isDragging = false
+        let wasTracking = isTrackingPointer || isDragging
+        isTrackingPointer = false
+        if isDragging { isDragging = false }
         didMoveDuringDrag = false
+        dismissedContextMenuOnMouseDown = false
         directionalDragHeading = nil
         dragSamples.removeAll()
-        if wasDragging {
+        if wasTracking {
             panel?.ignoresMouseEvents = true
             if let wake = NSEvent.otherEvent(
                 with: .applicationDefined,
@@ -588,21 +699,23 @@ final class PetOverlayController: ObservableObject {
 
     private func applyPowerPauseState() {
         // Drive background DshBridge ONLY from sleep/lock or explicit hidden mode (enables App Nap when hidden!)
-        let bridgePaused = isScreenAsleep || isScreenLocked || (settings.visibilityMode == .hidden)
+        let bridgePaused = isDeviceInactiveOrLocked || (settings.visibilityMode == .hidden)
         bridge.setPowerState(paused: bridgePaused, lowPowerMode: isLowPowerMode)
 
-        let uiPaused = isPowerPaused
+        let uiPaused = isPowerPaused || !isOverlayVisible
         if uiPaused {
             cancelActiveDragIfNeeded()
             isHoveringPet = false
-            frameTimer?.invalidate()
-            frameTimer = nil
-            momentumTimer?.invalidate()
-            momentumTimer = nil
+            frameTimer?.invalidate(); frameTimer = nil
+            momentumTimer?.invalidate(); momentumTimer = nil
+            overrideResetTimer?.invalidate(); overrideResetTimer = nil
+            activeOverrideState = nil
+            celebrationLimitTimer?.invalidate(); celebrationLimitTimer = nil
+            hoverJumpLimitTimer?.invalidate(); hoverJumpLimitTimer = nil
             spritePresenter.setFloating(false)
             panel?.ignoresMouseEvents = true
             detachMouseMonitors()
-        } else if isOverlayVisible {
+        } else {
             startMouseTrackingAndGlobalMonitors()
             refreshAnimationLoop(force: true)
             refreshMouseHitTestNow()
@@ -620,10 +733,14 @@ final class PetOverlayController: ObservableObject {
     }
 
     func showOverlay(wave: Bool = true) {
+        let wasReconciling = isReconcilingVisibility
+        isReconcilingVisibility = true
+        defer { isReconcilingVisibility = wasReconciling }
+
+        if !isOverlayVisible { isOverlayVisible = true }
         if settings.visibilityMode == .hidden {
             settings.visibilityMode = .always
         }
-        isOverlayVisible = true
         isPanelOccluded = false
         panel?.orderFrontRegardless()
         applyPowerPauseState()
@@ -635,23 +752,26 @@ final class PetOverlayController: ObservableObject {
     }
 
     func hideOverlay(persistHiddenMode: Bool = false) {
+        let wasReconciling = isReconcilingVisibility
+        isReconcilingVisibility = true
+        defer { isReconcilingVisibility = wasReconciling }
+
+        if isOverlayVisible { isOverlayVisible = false }
         if persistHiddenMode && settings.visibilityMode == .always {
             settings.visibilityMode = .hidden
         }
         cancelActiveDragIfNeeded()
         isHoveringPet = false
-        isContextMenuOpen = false
-        isQuickChatOpen = false
-        isActivityStackOpen = false
-        isOverlayVisible = false
-        frameTimer?.invalidate()
-        frameTimer = nil
-        momentumTimer?.invalidate()
-        momentumTimer = nil
-        overrideResetTimer?.invalidate()
-        overrideResetTimer = nil
-        celebrationLimitTimer?.invalidate()
-        celebrationLimitTimer = nil
+        if isContextMenuOpen { isContextMenuOpen = false }
+        if isQuickChatOpen { isQuickChatOpen = false }
+        if isActivityStackOpen { isActivityStackOpen = false }
+        quickChatNoticeWorkItem?.cancel(); quickChatNoticeWorkItem = nil
+        if quickChatNotice != nil { quickChatNotice = nil }
+        frameTimer?.invalidate(); frameTimer = nil
+        momentumTimer?.invalidate(); momentumTimer = nil
+        overrideResetTimer?.invalidate(); overrideResetTimer = nil
+        celebrationLimitTimer?.invalidate(); celebrationLimitTimer = nil
+        hoverJumpLimitTimer?.invalidate(); hoverJumpLimitTimer = nil
         activeOverrideState = nil
         spritePresenter.setFloating(false)
         detachMouseMonitors()
@@ -685,18 +805,28 @@ final class PetOverlayController: ObservableObject {
     }
 
     func reconcileVisibility() {
-        if settings.visibilityMode == .hidden {
+        guard !isReconcilingVisibility else { return }
+        isReconcilingVisibility = true
+        defer { isReconcilingVisibility = false }
+
+        switch settings.visibilityMode {
+        case .hidden:
             if isOverlayVisible { hideOverlay() }
-        } else if settings.visibilityMode == .always {
+            else { applyPowerPauseState() }
+        case .always:
             if !isOverlayVisible {
                 isOverlayVisible = true
                 isPanelOccluded = false
                 panel?.orderFrontRegardless()
+            }
+            applyPowerPauseState()
+        case .onDemand:
+            let hasActiveUI = isQuickChatOpen || isActivityStackOpen || !bridge.pendingApprovals.isEmpty
+            if isOverlayVisible && !hasActiveUI {
+                hideOverlay()
+            } else {
                 applyPowerPauseState()
             }
-        } else {
-            // Switching .hidden -> .onDemand should re-enable background bridge polling
-            applyPowerPauseState()
         }
         refreshAnimationLoop(force: false)
     }
@@ -708,9 +838,12 @@ final class PetOverlayController: ObservableObject {
     }
 
     func openQuickChat() {
-        isContextMenuOpen = false
+        guard isOverlayVisible else { return }
+        if isContextMenuOpen { isContextMenuOpen = false }
+        if isActivityStackOpen { isActivityStackOpen = false }
         if settings.stashedEdge != nil { unstashFromEdge() }
-        isQuickChatOpen = true
+        if !isQuickChatOpen { isQuickChatOpen = true }
+        quickChatFocusToken &+= 1
         panel?.allowKeyFocus = true
         NSApp.activate(ignoringOtherApps: true)
         panel?.makeKeyAndOrderFront(nil)
@@ -718,23 +851,29 @@ final class PetOverlayController: ObservableObject {
     }
 
     func closeQuickChat() {
-        isQuickChatOpen = false
-        quickChatError = nil
+        quickChatNoticeWorkItem?.cancel(); quickChatNoticeWorkItem = nil
+        if isQuickChatOpen { isQuickChatOpen = false }
+        if quickChatError != nil { quickChatError = nil }
+        if quickChatNotice != nil { quickChatNotice = nil }
         panel?.allowKeyFocus = false
         panel?.resignKey()
         refreshMouseHitTestNow()
     }
 
     func toggleActivityStack() {
-        isContextMenuOpen = false
+        if isContextMenuOpen { isContextMenuOpen = false }
         if settings.stashedEdge != nil { unstashFromEdge() }
+        let willOpen = !isActivityStackOpen
+        if willOpen && isQuickChatOpen {
+            closeQuickChat()
+        }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-            isActivityStackOpen.toggle()
+            isActivityStackOpen = willOpen
         }
     }
 
     func attachDroppedFileURLs(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty, isOverlayVisible else { return }
         for url in urls {
             let isImg = ["png", "jpg", "jpeg", "webp", "gif", "heic"].contains(url.pathExtension.lowercased())
             if !quickChatAttachments.contains(where: { $0.fileURL == url }) {
@@ -746,23 +885,42 @@ final class PetOverlayController: ObservableObject {
     }
 
     func submitQuickChat() {
+        guard !quickChatSending else { return }
         let text = quickChatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !quickChatAttachments.isEmpty else { return }
         let attachments = quickChatAttachments
-        Task { @MainActor in
-            quickChatSending = true
-            quickChatError = nil
-            let result = await bridge.createQuickChat(prompt: text, attachments: attachments)
-            quickChatSending = false
+        quickChatSending = true
+        quickChatError = nil
+        quickChatNotice = nil
+        quickChatNoticeWorkItem?.cancel(); quickChatNoticeWorkItem = nil
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await self.bridge.createQuickChat(prompt: text, attachments: attachments)
+            self.quickChatSending = false
             switch result {
-            case .success:
-                quickChatDraft = ""
-                quickChatAttachments = []
-                closeQuickChat()
-                isActivityStackOpen = true
-                triggerTransientAnimation(.jumping, duration: 0.9)
+            case .success(let sid):
+                self.quickChatDraft = ""
+                self.quickChatAttachments = []
+                if sid == "clipboard-fallback" {
+                    self.quickChatNotice = self.bridge.latestBridgeNotice ?? "已复制内容并唤起 DeepSeek Harness"
+                    let item = DispatchWorkItem { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.quickChatNoticeWorkItem = nil
+                            self?.closeQuickChat()
+                        }
+                    }
+                    self.quickChatNoticeWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+                } else {
+                    self.closeQuickChat()
+                    if self.isOverlayVisible {
+                        self.isActivityStackOpen = true
+                        self.triggerTransientAnimation(.jumping, duration: 0.9)
+                    }
+                }
             case .failure(let err):
-                quickChatError = err.localizedDescription
+                self.quickChatError = err.localizedDescription
             }
         }
     }
@@ -770,11 +928,20 @@ final class PetOverlayController: ObservableObject {
     func captureAppshotForQuickChat() {
         guard !isCapturingAppshot else { return }
         isCapturingAppshot = true
-        Task { @MainActor in
-            defer { isCapturingAppshot = false }
-            if let shot = await bridge.captureAppshot() {
-                quickChatAttachments.append(shot)
-                openQuickChat()
+        quickChatError = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isCapturingAppshot = false }
+            if let shot = await self.bridge.captureAppshot() {
+                if !self.quickChatAttachments.contains(where: { $0.fileURL == shot.fileURL }) {
+                    self.quickChatAttachments.append(shot)
+                }
+                if self.isOverlayVisible {
+                    self.openQuickChat()
+                }
+            } else if self.isOverlayVisible && self.isQuickChatOpen {
+                // Restore Quick Chat focus cleanly when user presses Esc to cancel screencapture
+                self.openQuickChat()
             }
         }
     }
@@ -782,6 +949,8 @@ final class PetOverlayController: ObservableObject {
     func pickAttachmentFilesForQuickChat() {
         guard !isPickingAttachmentFile else { return }
         isPickingAttachmentFile = true
+        mouseBurstTimer?.invalidate(); mouseBurstTimer = nil
+        detachIdleMouseWakeTriggers()
         panel?.ignoresMouseEvents = true
         let openPanel = NSOpenPanel()
         openPanel.allowsMultipleSelection = true
@@ -797,9 +966,11 @@ final class PetOverlayController: ObservableObject {
                 self.isPickingAttachmentFile = false
                 if response == .OK, !openPanel.urls.isEmpty {
                     self.attachDroppedFileURLs(openPanel.urls)
-                } else if self.isQuickChatOpen {
+                } else if self.isOverlayVisible && self.isQuickChatOpen {
                     self.openQuickChat()
-                } else {
+                }
+                if self.isOverlayVisible && !self.isPowerPaused {
+                    self.armIdleMouseWakeTriggers()
                     self.refreshMouseHitTestNow()
                 }
             }
@@ -827,7 +998,7 @@ final class PetOverlayController: ObservableObject {
     }
 
     func openSettingsWindow() {
-        isContextMenuOpen = false
+        if isContextMenuOpen { isContextMenuOpen = false }
         if let existing = settingsWindow {
             NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
@@ -836,10 +1007,13 @@ final class PetOverlayController: ObservableObject {
         let hosting = NSHostingController(rootView: SettingsView(controller: self))
         let win = NSWindow(contentViewController: hosting)
         win.title = "DeepSeek 小鲸娘 · 设置"
-        win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         win.setContentSize(NSSize(width: 580, height: 640))
         win.center()
         win.isReleasedWhenClosed = false
+        if localMoveMonitor != nil {
+            win.acceptsMouseMovedEvents = true
+        }
         self.settingsWindow = win
 
         if let oldObs = settingsCloseObserver {
@@ -870,41 +1044,49 @@ final class PetOverlayController: ObservableObject {
     func handlePetClick() {
         if isContextMenuOpen {
             isContextMenuOpen = false
+            refreshAnimationLoop(force: false)
             return
         }
         if settings.stashedEdge != nil {
             unstashFromEdge()
+            if isQuickChatOpen { closeQuickChat() }
             withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                 isActivityStackOpen = true
             }
             return
         }
+        let willOpen = !isActivityStackOpen
+        if willOpen && isQuickChatOpen { closeQuickChat() }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-            isActivityStackOpen.toggle()
+            isActivityStackOpen = willOpen
         }
         triggerTransientAnimation(.jumping, duration: 0.95)
         playPopSound()
     }
 
     func handlePetDoubleClick() {
-        isDragging = false
+        isTrackingPointer = false
+        if isDragging { isDragging = false }
         didMoveDuringDrag = false
         if settings.stashedEdge != nil {
             unstashFromEdge()
             return
         }
-        bridge.openDeepSeekHarness(conversationId: bridge.sessions.first?.id)
+        let targetSessionId = bridge.sessions.first(where: { !$0.isWelcomeCard })?.id
+        bridge.openDeepSeekHarness(conversationId: targetSessionId)
     }
 
     func beginDrag(at mouseScreen: CGPoint) {
         guard let panel else { return }
-        momentumTimer?.invalidate()
-        momentumTimer = nil
+        momentumTimer?.invalidate(); momentumTimer = nil
+        mouseBurstTimer?.invalidate(); mouseBurstTimer = nil
+        detachIdleMouseWakeTriggers()
+
+        dismissedContextMenuOnMouseDown = isContextMenuOpen
         if isContextMenuOpen { isContextMenuOpen = false }
         isHoveringPet = false
         panel.ignoresMouseEvents = false
-        isDragging = true
-        spritePresenter.setFloating(false)
+        isTrackingPointer = true
         didMoveDuringDrag = false
         dragStartMouseScreen = mouseScreen
         dragStartPanelOrigin = panel.frame.origin
@@ -913,13 +1095,15 @@ final class PetOverlayController: ObservableObject {
     }
 
     func updateDrag(at mouseScreen: CGPoint) {
-        guard isDragging, let panel else { return }
+        guard isTrackingPointer, let panel else { return }
         let now = CACurrentMediaTime()
         let dxTotal = mouseScreen.x - dragStartMouseScreen.x
         let dyTotal = mouseScreen.y - dragStartMouseScreen.y
 
         if !didMoveDuringDrag && hypot(dxTotal, dyTotal) > 3.5 {
             didMoveDuringDrag = true
+            if !isDragging { isDragging = true }
+            spritePresenter.setFloating(false)
             currentGazeCell = nil
             if isActivityStackOpen { isActivityStackOpen = false }
             if isQuickChatOpen { closeQuickChat() }
@@ -929,6 +1113,8 @@ final class PetOverlayController: ObservableObject {
                 suppressSettingsSave = false
             }
         }
+
+        guard didMoveDuringDrag else { return }
 
         panel.setFrameOrigin(NSPoint(
             x: round(dragStartPanelOrigin.x + dxTotal),
@@ -940,7 +1126,7 @@ final class PetOverlayController: ObservableObject {
             dragSamples.removeFirst()
         }
 
-        if didMoveDuringDrag && (now - lastHeadingSwitchTime) >= 0.055 {
+        if (now - lastHeadingSwitchTime) >= 0.055 {
             let vel = computedDragVelocity(now: now)
             if hypot(vel.dx, vel.dy) > 55 {
                 let deg = (atan2(vel.dx, vel.dy) * 180.0 / .pi + 360.0).truncatingRemainder(dividingBy: 360.0)
@@ -954,17 +1140,48 @@ final class PetOverlayController: ObservableObject {
         }
     }
 
+    func cancelDragFromInteraction() {
+        guard isTrackingPointer else { return }
+        let moved = didMoveDuringDrag
+        isTrackingPointer = false
+        if isDragging { isDragging = false }
+        didMoveDuringDrag = false
+        dismissedContextMenuOnMouseDown = false
+        directionalDragHeading = nil
+        dragSamples.removeAll()
+        if moved, let panel {
+            panel.setFrameOrigin(dragStartPanelOrigin)
+            clampPanelToVisibleScreen()
+        }
+        refreshAnimationLoop(force: false)
+        if isOverlayVisible && !isPowerPaused {
+            armIdleMouseWakeTriggers()
+            refreshMouseHitTestNow()
+        }
+    }
+
     func endDrag(at mouseScreen: CGPoint, onTap: (() -> Void)? = nil) {
-        guard isDragging else { return }
-        isDragging = false
+        guard isTrackingPointer else { return }
+        isTrackingPointer = false
+        if isDragging { isDragging = false }
         isHoveringPet = false
+        let wasContextMenuTap = dismissedContextMenuOnMouseDown
+        dismissedContextMenuOnMouseDown = false
+
         guard didMoveDuringDrag else {
             directionalDragHeading = nil
             dragSamples.removeAll()
-            if let onTap {
+            if wasContextMenuTap {
+                refreshAnimationLoop(force: false)
+            } else if let onTap {
                 onTap()
+                refreshAnimationLoop(force: false)
             } else {
                 handlePetClick()
+            }
+            if isOverlayVisible && !isPowerPaused {
+                armIdleMouseWakeTriggers()
+                refreshMouseHitTestNow()
             }
             return
         }
@@ -984,9 +1201,12 @@ final class PetOverlayController: ObservableObject {
         if settings.edgeStashEnabled, checkAndApplyEdgeStash() {
             directionalDragHeading = nil
             updateQuadrantLayout()
-            settings.save()
+            scheduleDebouncedSettingsSave()
             refreshAnimationLoop(force: true)
-            refreshMouseHitTestNow()
+            if isOverlayVisible && !isPowerPaused {
+                armIdleMouseWakeTriggers()
+                refreshMouseHitTestNow()
+            }
             return
         }
 
@@ -997,7 +1217,10 @@ final class PetOverlayController: ObservableObject {
             clampPanelToVisibleScreen()
             persistCurrentPosition()
             refreshAnimationLoop(force: true)
-            refreshMouseHitTestNow()
+            if isOverlayVisible && !isPowerPaused {
+                armIdleMouseWakeTriggers()
+                refreshMouseHitTestNow()
+            }
         }
     }
 
@@ -1012,24 +1235,40 @@ final class PetOverlayController: ObservableObject {
     }
 
     private func startThrowMomentum(initialVelocity: CGVector) {
+        guard let panel else { return }
         let vx = initialVelocity.dx.isFinite ? initialVelocity.dx : 0
         let vy = initialVelocity.dy.isFinite ? initialVelocity.dy : 0
+        momentumOrigin = panel.frame.origin
         momentumVX = max(-2000, min(2000, vx))
         momentumVY = max(-2000, min(2000, vy))
         let now = CACurrentMediaTime()
         momentumStartTime = now
         lastMomentumTickTime = now
         spritePresenter.setFloating(false)
+        mouseBurstTimer?.invalidate(); mouseBurstTimer = nil
+        detachIdleMouseWakeTriggers()
 
         momentumTimer?.invalidate()
-        let maxFPS = Double(max(60, min(120, panel?.screen?.maximumFramesPerSecond ?? 60)))
-        let stepInterval = 1.0 / (isLowPowerMode ? min(60.0, maxFPS) : maxFPS)
+        let stepInterval = 1.0 / 60.0 // Cap WindowServer frame IPC at 60Hz (zero visual loss for 12fps sprite)
         let timer = Timer(timeInterval: stepInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.stepThrowMomentum() }
         }
         timer.tolerance = 0.002
         RunLoop.main.add(timer, forMode: .common)
         momentumTimer = timer
+    }
+
+    private func finishThrowMomentum() {
+        momentumTimer?.invalidate()
+        momentumTimer = nil
+        directionalDragHeading = nil
+        clampPanelToVisibleScreen()
+        persistCurrentPosition()
+        refreshAnimationLoop(force: true)
+        if isOverlayVisible && !isPowerPaused {
+            armIdleMouseWakeTriggers()
+            refreshMouseHitTestNow()
+        }
     }
 
     private func stepThrowMomentum() {
@@ -1040,49 +1279,61 @@ final class PetOverlayController: ObservableObject {
         }
         let now = CACurrentMediaTime()
         if !momentumVX.isFinite || !momentumVY.isFinite || (now - momentumStartTime) > 3.5 {
-            momentumTimer?.invalidate()
-            momentumTimer = nil
-            directionalDragHeading = nil
-            clampPanelToVisibleScreen()
-            persistCurrentPosition()
-            refreshAnimationLoop(force: true)
+            finishThrowMomentum()
             return
         }
         let dt = CGFloat(min(0.033, max(0.004, now - lastMomentumTickTime)))
         lastMomentumTickTime = now
 
-        var origin = panel.frame.origin
-        origin.x += momentumVX * dt
-        origin.y += momentumVY * dt
+        momentumOrigin.x += momentumVX * dt
+        momentumOrigin.y += momentumVY * dt
 
-        if let screen = screenForPoint(mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main {
+        var bounced = false
+        if let screen = nearestScreen(for: mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main {
             let bounds = panelBounds(for: screen)
-            if origin.x < bounds.minX { origin.x = bounds.minX; momentumVX = -momentumVX * 0.42 }
-            if origin.x > bounds.maxX { origin.x = bounds.maxX; momentumVX = -momentumVX * 0.42 }
-            if origin.y < bounds.minY { origin.y = bounds.minY; momentumVY = -momentumVY * 0.42 }
-            if origin.y > bounds.maxY { origin.y = bounds.maxY; momentumVY = -momentumVY * 0.42 }
+            if momentumOrigin.x < bounds.minX {
+                momentumOrigin.x = bounds.minX
+                if momentumVX < 0 { momentumVX = -momentumVX * 0.42; bounced = true }
+            } else if momentumOrigin.x > bounds.maxX {
+                momentumOrigin.x = bounds.maxX
+                if momentumVX > 0 { momentumVX = -momentumVX * 0.42; bounced = true }
+            }
+            if momentumOrigin.y < bounds.minY {
+                momentumOrigin.y = bounds.minY
+                if momentumVY < 0 { momentumVY = -momentumVY * 0.42; bounced = true }
+            } else if momentumOrigin.y > bounds.maxY {
+                momentumOrigin.y = bounds.maxY
+                if momentumVY > 0 { momentumVY = -momentumVY * 0.42; bounced = true }
+            }
         }
 
-        panel.setFrameOrigin(NSPoint(x: round(origin.x), y: round(origin.y)))
+        let targetOrigin = NSPoint(x: round(momentumOrigin.x), y: round(momentumOrigin.y))
+        if targetOrigin != panel.frame.origin {
+            panel.setFrameOrigin(targetOrigin)
+        }
+
+        if bounced && hypot(momentumVX, momentumVY) > 55 {
+            let deg = (atan2(momentumVX, momentumVY) * 180.0 / .pi + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let snapped = Int(round(deg / 45.0)) * 45 % 360
+            if directionalDragHeading != snapped {
+                directionalDragHeading = snapped
+                refreshAnimationLoop(force: false)
+            }
+        }
 
         let decay = pow(0.0022, dt)
         momentumVX *= decay
         momentumVY *= decay
 
         if hypot(momentumVX, momentumVY) < 30 {
-            momentumTimer?.invalidate()
-            momentumTimer = nil
-            directionalDragHeading = nil
-            clampPanelToVisibleScreen()
-            persistCurrentPosition()
-            refreshAnimationLoop(force: true)
-            refreshMouseHitTestNow()
+            finishThrowMomentum()
         }
     }
 
     private func snapStashedEdgeToCurrentScreen(_ edge: StashedEdge) {
-        guard let panel,
-              let screen = screenForPoint(mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+        guard let panel else { return }
+        updateQuadrantLayout()
+        guard let screen = nearestScreen(for: mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first else {
             return
         }
         let full = screen.frame
@@ -1095,40 +1346,51 @@ final class PetOverlayController: ObservableObject {
         panel.setFrameOrigin(CGPoint(x: targetX, y: clampedY))
     }
 
+    private func hasAdjacentScreen(on edge: StashedEdge, of screen: NSScreen, atY y: CGFloat) -> Bool {
+        let probeX: CGFloat = (edge == .left) ? (screen.frame.minX - 10) : (screen.frame.maxX + 10)
+        let probe = CGPoint(x: probeX, y: y)
+        return NSScreen.screens.contains { other in
+            other != screen && other.frame.contains(probe)
+        }
+    }
+
     private func checkAndApplyEdgeStash() -> Bool {
         guard !settings.pureMiniMode,
               let panel,
-              let screen = screenForPoint(mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main else { return false }
+              let screen = nearestScreen(for: mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main else { return false }
         let full = screen.frame
         let bounds = panelBounds(for: screen)
         let clampedY = max(bounds.minY, min(bounds.maxY, panel.frame.origin.y))
         let mascotCenter = mascotCenterInScreen()
         let mascotRect = mascotFrameInPanel()
 
-        if mascotCenter.x < full.minX + 26 {
-            settings.stashedEdge = .left
-            isActivityStackOpen = false
-            isQuickChatOpen = false
+        if mascotCenter.x < full.minX + 26 && !hasAdjacentScreen(on: .left, of: screen, atY: mascotCenter.y) {
+            if settings.stashedEdge != .left { settings.stashedEdge = .left }
+            if isActivityStackOpen { isActivityStackOpen = false }
+            if isQuickChatOpen { closeQuickChat() }
             let targetX = full.minX - mascotRect.minX - mascotRect.width * 0.48
             panel.setFrameOrigin(CGPoint(x: targetX, y: clampedY))
             persistCurrentPosition()
             return true
-        } else if mascotCenter.x > full.maxX - 26 {
-            settings.stashedEdge = .right
-            isActivityStackOpen = false
-            isQuickChatOpen = false
+        } else if mascotCenter.x > full.maxX - 26 && !hasAdjacentScreen(on: .right, of: screen, atY: mascotCenter.y) {
+            if settings.stashedEdge != .right { settings.stashedEdge = .right }
+            if isActivityStackOpen { isActivityStackOpen = false }
+            if isQuickChatOpen { closeQuickChat() }
             let targetX = full.maxX - mascotRect.maxX + mascotRect.width * 0.48
             panel.setFrameOrigin(CGPoint(x: targetX, y: clampedY))
             persistCurrentPosition()
             return true
         }
-        settings.stashedEdge = nil
+        if settings.stashedEdge != nil {
+            settings.stashedEdge = nil
+        }
         return false
     }
 
     func unstashFromEdge() {
         guard let panel, let edge = settings.stashedEdge else { return }
-        let screen = screenForPoint(mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        updateQuadrantLayout()
+        let screen = nearestScreen(for: mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
         settings.stashedEdge = nil
         guard let screen else { return }
         let full = screen.frame
@@ -1150,12 +1412,33 @@ final class PetOverlayController: ObservableObject {
         })
         let finalCenter = CGPoint(x: targetOrigin.x + mascotRect.midX, y: targetOrigin.y + mascotRect.midY)
         let key = displayKey(for: screen)
-        settings.positionsByDisplay[key] = DisplayPosition(centerX: finalCenter.x, centerY: finalCenter.y)
+        livePositionsByDisplay[key] = DisplayPosition(centerX: finalCenter.x, centerY: finalCenter.y)
+        liveLastDisplayKey = key
+        scheduleDebouncedSettingsSave()
         triggerTransientAnimation(.waving, duration: 1.1)
     }
 
-    private func screenForPoint(_ pt: CGPoint) -> NSScreen? {
-        NSScreen.screens.first(where: { $0.frame.contains(pt) })
+    private func nearestScreen(for pt: CGPoint) -> NSScreen? {
+        let screens = NSScreen.screens
+        if let exact = screens.first(where: { $0.frame.contains(pt) }) {
+            return exact
+        }
+        guard !screens.isEmpty, pt.x.isFinite, pt.y.isFinite else { return screens.first }
+        var best: NSScreen? = nil
+        var bestDistSq: CGFloat = .infinity
+        for s in screens {
+            let f = s.frame
+            let cx = max(f.minX, min(f.maxX, pt.x))
+            let cy = max(f.minY, min(f.maxY, pt.y))
+            let dx = pt.x - cx
+            let dy = pt.y - cy
+            let dSq = dx * dx + dy * dy
+            if dSq < bestDistSq {
+                bestDistSq = dSq
+                best = s
+            }
+        }
+        return best
     }
 
     private func panelBounds(for screen: NSScreen) -> (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat) {
@@ -1175,12 +1458,14 @@ final class PetOverlayController: ObservableObject {
     private func clampPanelToVisibleScreen() {
         guard let panel else { return }
         updateQuadrantLayout()
-        guard let screen = screenForPoint(mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main else { return }
+        guard let screen = nearestScreen(for: mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main else { return }
         let bounds = panelBounds(for: screen)
         var origin = panel.frame.origin
         origin.x = max(bounds.minX, min(bounds.maxX, origin.x))
         origin.y = max(bounds.minY, min(bounds.maxY, origin.y))
-        panel.setFrameOrigin(origin)
+        if origin != panel.frame.origin {
+            panel.setFrameOrigin(origin)
+        }
     }
 
     private func mascotFrameInPanel() -> CGRect {
@@ -1206,7 +1491,7 @@ final class PetOverlayController: ObservableObject {
 
     private func updateQuadrantLayout() {
         guard let panel else { return }
-        let screen = screenForPoint(mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main
+        let screen = nearestScreen(for: mascotCenterInScreen()) ?? panel.screen ?? NSScreen.main
         guard let work = screen?.visibleFrame else { return }
         let centerY = mascotCenterInScreen().y
         let threshold = expandsUpward ? (work.midY + 40) : (work.midY - 20)
@@ -1217,7 +1502,7 @@ final class PetOverlayController: ObservableObject {
             let newY = mascotFrameInPanel().minY
             let deltaY = oldY - newY
             panel.setFrameOrigin(CGPoint(x: panel.frame.origin.x, y: panel.frame.origin.y + deltaY))
-            if isDragging { dragStartPanelOrigin.y += deltaY }
+            if isTrackingPointer { dragStartPanelOrigin.y += deltaY }
         }
     }
 
@@ -1232,7 +1517,7 @@ final class PetOverlayController: ObservableObject {
     private func restoredPanelOrigin(for screen: NSScreen?, workArea: NSRect) -> CGPoint {
         let key = displayKey(for: screen)
         let localMascot = mascotFrameInPanel()
-        if let saved = settings.positionsByDisplay[key] {
+        if let saved = livePositionsByDisplay[key] {
             return CGPoint(x: CGFloat(saved.centerX) - localMascot.midX, y: CGFloat(saved.centerY) - localMascot.midY)
         }
         // Default bottom-right-ish offset so it sits cleanly alongside other desktop overlays
@@ -1244,27 +1529,54 @@ final class PetOverlayController: ObservableObject {
     private func persistCurrentPosition() {
         guard let panel else { return }
         let center = mascotCenterInScreen()
-        let key = displayKey(for: screenForPoint(center) ?? panel.screen ?? NSScreen.main)
-        settings.positionsByDisplay[key] = DisplayPosition(centerX: center.x, centerY: center.y)
+        let key = displayKey(for: nearestScreen(for: center) ?? panel.screen ?? NSScreen.main)
+        let nextPos = DisplayPosition(centerX: center.x, centerY: center.y)
+        if livePositionsByDisplay[key] != nextPos || liveLastDisplayKey != key {
+            livePositionsByDisplay[key] = nextPos
+            liveLastDisplayKey = key
+            scheduleDebouncedSettingsSave()
+        }
     }
 
     // MARK: - Animation Loop, 16-Direction Gaze & Event-Driven Mouse Passthrough
 
     func triggerTransientAnimation(_ state: PetAnimationState, duration: TimeInterval) {
+        guard isOverlayVisible, !isPowerPaused, !settings.pureMiniMode else { return }
         activeOverrideState = state
         overrideResetTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.activeOverrideState = nil
-                self?.refreshAnimationLoop(force: true)
+        let timer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.overrideResetTimer = nil
+                self.activeOverrideState = nil
+                self.refreshAnimationLoop(force: true)
             }
         }
         timer.tolerance = min(0.2, duration * 0.1)
+        RunLoop.main.add(timer, forMode: .common)
         overrideResetTimer = timer
         refreshAnimationLoop(force: true)
     }
 
+    private func scheduleHoverJumpLimitTimerIfNeeded() {
+        hoverJumpLimitTimer?.invalidate()
+        hoverJumpLimitTimer = nil
+        guard isOverlayVisible, !isPowerPaused, settings.hoverJumpEnabled, settings.stashedEdge == nil else { return }
+        let timer = Timer(timeInterval: 8.0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hoverJumpLimitTimer = nil
+                self.hoverJumpExpired = true
+                self.refreshAnimationLoop(force: true)
+            }
+        }
+        timer.tolerance = 0.8
+        RunLoop.main.add(timer, forMode: .common)
+        hoverJumpLimitTimer = timer
+    }
+
     private func resetCelebrationWindow(for state: PetAnimationState) {
+        guard isOverlayVisible, !isPowerPaused, !settings.pureMiniMode else { return }
         lastCelebrationState = state
         celebrationExpired = false
         celebrationLimitTimer?.invalidate()
@@ -1282,24 +1594,28 @@ final class PetOverlayController: ObservableObject {
         celebrationLimitTimer = timer
     }
 
-    var effectiveAnimationState: PetAnimationState {
-        if let override = activeOverrideState { return override }
-        if isHoveringPet && settings.hoverJumpEnabled && !isDragging && !isContextMenuOpen {
-            return .jumping
-        }
+    private func syncCelebrationStateIfNeeded() {
         let agg = bridge.aggregatePetState
         if agg == .review || agg == .failed {
             if lastCelebrationState != agg {
                 resetCelebrationWindow(for: agg)
-            }
-            if celebrationExpired {
-                return .idle
             }
         } else if lastCelebrationState != nil {
             lastCelebrationState = nil
             celebrationExpired = false
             celebrationLimitTimer?.invalidate()
             celebrationLimitTimer = nil
+        }
+    }
+
+    var effectiveAnimationState: PetAnimationState {
+        if let override = activeOverrideState { return override }
+        if isHoveringPet && !hoverJumpExpired && settings.hoverJumpEnabled && settings.stashedEdge == nil && !isDragging && !isContextMenuOpen {
+            return .jumping
+        }
+        let agg = bridge.aggregatePetState
+        if (agg == .review || agg == .failed) && lastCelebrationState == agg && celebrationExpired {
+            return .idle
         }
         return agg
     }
@@ -1312,43 +1628,51 @@ final class PetOverlayController: ObservableObject {
             && settings.stashedEdge == nil
             && settings.gentleFloatEnabled
             && !isDragging
+            && !isTrackingPointer
             && momentumTimer == nil
             && effectiveAnimationState == .idle
+    }
+
+    private func detachIdleMouseWakeTriggers() {
+        if let m = globalMoveMonitor { NSEvent.removeMonitor(m); globalMoveMonitor = nil }
+        if let m = localMoveMonitor { NSEvent.removeMonitor(m); localMoveMonitor = nil }
+        panel?.acceptsMouseMovedEvents = false
+        settingsWindow?.acceptsMouseMovedEvents = false
+    }
+
+    private func armIdleMouseWakeTriggers() {
+        guard !isPowerPaused, isOverlayVisible, !isTrackingPointer, !isDragging, momentumTimer == nil, !isPickingAttachmentFile else { return }
+        panel?.acceptsMouseMovedEvents = true
+        settingsWindow?.acceptsMouseMovedEvents = true
+        if globalMoveMonitor == nil {
+            globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+                MainActor.assumeIsolated { self?.onMouseActivityDetected() }
+            }
+        }
+        if localMoveMonitor == nil {
+            localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                MainActor.assumeIsolated { self?.onMouseActivityDetected() }
+                return event
+            }
+        }
     }
 
     private func detachMouseMonitors() {
         mouseBurstTimer?.invalidate()
         mouseBurstTimer = nil
-        if let m = globalMoveMonitor { NSEvent.removeMonitor(m); globalMoveMonitor = nil }
-        if let m = localMoveMonitor { NSEvent.removeMonitor(m); localMoveMonitor = nil }
+        detachIdleMouseWakeTriggers()
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
         if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
     }
 
-    /// Hybrid Burst-Detach mouse monitoring (95-99% fewer Mach IPC wakeups while keeping full gaze/hover/drop!)
+    /// Hybrid Burst-Detach mouse monitoring (0 idle wakeups/hr, works across our own Settings/QuickChat windows too!)
     private func startMouseTrackingAndGlobalMonitors() {
         guard !isPowerPaused, isOverlayVisible else { return }
-        if localMoveMonitor == nil {
-            localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
-                MainActor.assumeIsolated {
-                    guard let self, event.window === self.panel else { return }
-                    self.onMouseActivityDetected()
-                }
-                return event
-            }
-        }
-        if globalMoveMonitor == nil && mouseBurstTimer == nil {
-            armGlobalMouseWakeTrigger()
+        if mouseBurstTimer == nil {
+            armIdleMouseWakeTriggers()
         }
         syncOutsideClickMonitors()
         tickMouseTrackingAndPassthrough()
-    }
-
-    private func armGlobalMouseWakeTrigger() {
-        guard globalMoveMonitor == nil, !isPowerPaused, isOverlayVisible else { return }
-        globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.onMouseActivityDetected() }
-        }
     }
 
     private func syncOutsideClickMonitors() {
@@ -1372,11 +1696,11 @@ final class PetOverlayController: ObservableObject {
     }
 
     private func onMouseActivityDetected() {
-        guard isOverlayVisible, !isPowerPaused, !isDragging, momentumTimer == nil, !isPickingAttachmentFile else { return }
-        if let m = globalMoveMonitor {
-            NSEvent.removeMonitor(m)
-            globalMoveMonitor = nil
+        guard isOverlayVisible, !isPowerPaused, !isTrackingPointer, !isDragging, momentumTimer == nil, !isPickingAttachmentFile else {
+            detachIdleMouseWakeTriggers()
+            return
         }
+        detachIdleMouseWakeTriggers()
         lastMouseMovedTime = CACurrentMediaTime()
         tickMouseTrackingAndPassthrough()
         if mouseBurstTimer == nil {
@@ -1396,15 +1720,21 @@ final class PetOverlayController: ObservableObject {
         return interactiveRects.values.contains { $0.insetBy(dx: -32, dy: -32).contains(localPt) }
     }
 
+    private func distanceToRect(_ pt: CGPoint, _ rect: CGRect) -> CGFloat {
+        let cx = max(rect.minX, min(rect.maxX, pt.x))
+        let cy = max(rect.minY, min(rect.maxY, pt.y))
+        return hypot(pt.x - cx, pt.y - cy)
+    }
+
     private func scheduleNextMouseBurstPoll() {
         mouseBurstTimer?.invalidate()
         mouseBurstTimer = nil
-        guard isOverlayVisible, !isPowerPaused, !isDragging, momentumTimer == nil, !isPickingAttachmentFile else {
-            armGlobalMouseWakeTrigger()
+        guard isOverlayVisible, !isPowerPaused, !isTrackingPointer, !isDragging, momentumTimer == nil, !isPickingAttachmentFile else {
             return
         }
         let mouseScreen = NSEvent.mouseLocation
         let nearActive = isCursorNearActiveRegions(mouseScreen) || isFileDropTargeted
+        let distToPanel = panel.map { distanceToRect(mouseScreen, $0.frame) } ?? .infinity
         let mascotCenter = mascotCenterInScreen()
         let inGazeRadius = hypot(mouseScreen.x - mascotCenter.x, mouseScreen.y - mascotCenter.y) <= 640
         let needsFarGaze = !isLowPowerMode
@@ -1419,18 +1749,19 @@ final class PetOverlayController: ObservableObject {
         let interval: TimeInterval
         if nearActive {
             interval = isLowPowerMode ? 0.08 : 0.04
+        } else if distToPanel <= 220 {
+            interval = isLowPowerMode ? 0.12 : 0.08
         } else if needsFarGaze || needsFarProximity {
             interval = 0.15
         } else {
-            interval = isLowPowerMode ? 0.35 : 0.25
+            interval = isLowPowerMode ? 0.60 : 0.40
         }
 
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.mouseBurstTimer = nil
-                guard self.isOverlayVisible, !self.isPowerPaused, !self.isDragging, self.momentumTimer == nil, !self.isPickingAttachmentFile else {
-                    self.armGlobalMouseWakeTrigger()
+                guard self.isOverlayVisible, !self.isPowerPaused, !self.isTrackingPointer, !self.isDragging, self.momentumTimer == nil, !self.isPickingAttachmentFile else {
                     return
                 }
                 let now = CACurrentMediaTime()
@@ -1440,7 +1771,7 @@ final class PetOverlayController: ObservableObject {
                     self.tickMouseTrackingAndPassthrough()
                 }
                 if now - self.lastMouseMovedTime >= 0.55 && !self.isFileDropTargeted {
-                    self.armGlobalMouseWakeTrigger()
+                    self.armIdleMouseWakeTriggers()
                 } else {
                     self.scheduleNextMouseBurstPoll()
                 }
@@ -1463,7 +1794,13 @@ final class PetOverlayController: ObservableObject {
     }
 
     private func handleLocalClickCheck(event: NSEvent) {
-        guard let panel, event.window === panel else { return }
+        guard let panel, !isCapturingAppshot, !isPickingAttachmentFile else { return }
+        if event.window !== panel {
+            if !(event.window is NSOpenPanel) && isContextMenuOpen {
+                isContextMenuOpen = false
+            }
+            return
+        }
         let localPt = CGPoint(x: event.locationInWindow.x, y: panel.frame.height - event.locationInWindow.y)
         if isContextMenuOpen {
             let inMenu = interactiveRects["context-menu"]?.insetBy(dx: -4, dy: -4).contains(localPt) ?? false
@@ -1471,6 +1808,14 @@ final class PetOverlayController: ObservableObject {
             let inPureMiniPill = settings.pureMiniMode && (interactiveRects["mini-pill"]?.contains(localPt) ?? false)
             if !inMenu && !(event.type == .rightMouseDown && (inMascot || inPureMiniPill)) {
                 isContextMenuOpen = false
+            }
+        }
+        if isQuickChatOpen {
+            let inQuickChat = interactiveRects["quick-chat"]?.insetBy(dx: -4, dy: -4).contains(localPt) ?? false
+            let inPill = interactiveRects["mini-pill"]?.insetBy(dx: -4, dy: -4).contains(localPt) ?? false
+            let inApproval = interactiveRects["approval-banner"]?.insetBy(dx: -4, dy: -4).contains(localPt) ?? false
+            if !inQuickChat && !inPill && !inApproval {
+                closeQuickChat()
             }
         }
     }
@@ -1481,7 +1826,7 @@ final class PetOverlayController: ObservableObject {
             if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
             return
         }
-        if isDragging || momentumTimer != nil {
+        if isTrackingPointer || isDragging || momentumTimer != nil {
             if panel.ignoresMouseEvents { panel.ignoresMouseEvents = false }
             return
         }
@@ -1501,7 +1846,7 @@ final class PetOverlayController: ObservableObject {
             }
         }
         let insideAny = interactiveRects.values.contains { $0.insetBy(dx: -6, dy: -6).contains(localPt) }
-        let shouldAccept = isDragging || isFileDropTargeted || insideAny
+        let shouldAccept = isTrackingPointer || isDragging || isFileDropTargeted || insideAny
         if panel.ignoresMouseEvents == shouldAccept {
             panel.ignoresMouseEvents = !shouldAccept
         }
@@ -1544,6 +1889,10 @@ final class PetOverlayController: ObservableObject {
     }
 
     func refreshAnimationLoop(force: Bool) {
+        syncCelebrationStateIfNeeded()
+        if isLowPowerMode || !settings.gazeTrackingEnabled {
+            currentGazeCell = nil
+        }
         spritePresenter.setFloating(shouldGentleFloat)
         guard isOverlayVisible, !isPowerPaused, !settings.pureMiniMode else {
             frameTimer?.invalidate()
@@ -1621,6 +1970,7 @@ final class PetOverlayController: ObservableObject {
         }
         let spec = frameSequence[frameIndex % frameSequence.count]
         spritePresenter.update(image: SpriteSheetCache.shared.cellImage(for: pet, row: spec.rowIndex, col: spec.columnIndex))
+        guard frameSequence.count > 1 else { return }
         let baseDelay = Double(spec.durationMs) / 1000.0
         let delay = (isLowPowerMode && directionalDragHeading == nil) ? (baseDelay * 1.8) : baseDelay
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
@@ -1636,7 +1986,7 @@ final class PetOverlayController: ObservableObject {
     }
 
     private func playSound(for status: SessionStatus) {
-        guard settings.soundEffectsEnabled else { return }
+        guard settings.soundEffectsEnabled, settings.visibilityMode != .hidden, !isDeviceInactiveOrLocked else { return }
         let name: String
         switch status {
         case .review: name = "Glass"
@@ -1648,7 +1998,7 @@ final class PetOverlayController: ObservableObject {
     }
 
     private func playPopSound() {
-        guard settings.soundEffectsEnabled else { return }
+        guard settings.soundEffectsEnabled, settings.visibilityMode != .hidden, !isDeviceInactiveOrLocked else { return }
         NSSound(named: NSSound.Name("Pop"))?.play()
     }
 }

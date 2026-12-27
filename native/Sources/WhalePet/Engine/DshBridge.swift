@@ -20,32 +20,64 @@ final class DshBridge: ObservableObject {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.timeoutIntervalForRequest = 4.0
+        cfg.connectionProxyDictionary = [:] // Never leak loopback token/prompts to system HTTP/PAC proxies
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 5.0
+        cfg.timeoutIntervalForResource = 10.0
+        cfg.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: cfg)
     }()
+
+    private let connectionRegistry = PushConnectionRegistry(maxConnections: 16)
     private var listener: NWListener?
     private var pollTimer: Timer?
+    private var refreshTask: Task<Void, Never>?
     private var cacheSaveWorkItem: DispatchWorkItem?
     private var disconnectedStreak: Int = 0
     private var mutedSessionIds: Set<String> = []
     private var lastSavedSessionsData: Data? = nil
     private var isPowerPaused: Bool = false
     private var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var isShutDown: Bool = false
+
+    private var lastAppliedSnapshotTimestamp: Double? = nil
+    private var lastContactAt: Date? = nil
+    private var lastPollDeferralAt: Date = .distantPast
+    private var resolvingApprovalIds: Set<String> = []
+    private var recentlyResolvedApprovals: [String: Date] = [:]
+    private var seenApprovalIds: Set<String> = []
 
     var onStatusEscalation: ((SessionStatus, String) -> Void)?
     var onPendingApprovalArrived: ((PendingApprovalRequest) -> Void)?
     var onNewSessionWave: (() -> Void)?
+    var onShutdownRequested: (() -> Void)?
 
-    init(bridgePort: UInt16 = 47829, pushPort: UInt16 = 47830, authToken: String? = nil) {
+    nonisolated private static let maxHeaderBytes = 65_536
+    nonisolated private static let maxBodyBytes = 512_000
+    private static let maxPendingApprovals = 32
+    private static let approvalTombstoneTTL: TimeInterval = 5.0
+
+    init(bridgePort: UInt16 = 47829, pushPort: UInt16 = 47830, authToken: String = "") {
         self.bridgePort = bridgePort
         self.pushPort = pushPort
-        self.bridgeAuthToken = authToken ?? ProcessInfo.processInfo.environment["DSH_WHALE_PET_TOKEN"] ?? ""
+        self.bridgeAuthToken = Self.sanitizeAuthToken(authToken)
         try? FileManager.default.createDirectory(at: PetSettings.settingsDirectory, withIntermediateDirectories: true)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: PetSettings.settingsDirectory.path)
         loadCachedSessions()
-        startPushReceiver()
-        startPollingPlugin()
+        if !self.bridgeAuthToken.isEmpty {
+            startPushReceiver()
+            startPollingPlugin()
+        }
+    }
+
+    nonisolated private static func sanitizeAuthToken(_ raw: String) -> String {
+        let filtered = raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F
+        }
+        return String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespaces)
     }
 
     nonisolated private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
@@ -57,28 +89,78 @@ final class DshBridge: ObservableObject {
         return diff == 0
     }
 
+    nonisolated private static func isValidPortDigits(_ raw: Substring) -> Bool {
+        guard !raw.isEmpty, raw.count <= 5, raw.first != "0",
+              raw.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let p = Int(raw), (1...65535).contains(p) else {
+            return false
+        }
+        return true
+    }
+
     nonisolated private static func isAllowedLoopbackHost(_ raw: String) -> Bool {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let s = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if s.isEmpty { return false }
         if s == "127.0.0.1" || s == "localhost" || s == "[::1]" { return true }
-        guard !s.contains("/"), !s.contains("@"), !s.contains("?"), !s.contains("#") else { return false }
+        guard !s.contains("/"), !s.contains("@"), !s.contains("?"), !s.contains("#"), !s.contains(" ") else { return false }
         if s.hasPrefix("[::1]:") {
-            return Int(s.dropFirst("[::1]:".count)).map { (1...65535).contains($0) } ?? false
+            return isValidPortDigits(s.dropFirst("[::1]:".count))
         }
         let parts = s.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 2,
               parts[0] == "127.0.0.1" || parts[0] == "localhost",
-              let p = Int(parts[1]), (1...65535).contains(p) else { return false }
+              isValidPortDigits(parts[1]) else { return false }
         return true
     }
 
-    nonisolated private static func sendHTTPStatus(on connection: NWConnection, status: String, json: String) {
-        let http = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"
-        connection.send(content: http.data(using: .utf8), completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+    nonisolated private static func isValidHeaderName(_ name: Substring) -> Bool {
+        guard !name.isEmpty else { return false }
+        for b in name.utf8 {
+            let ok = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
+                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27
+                || b == 0x2A || b == 0x2B || b == 0x2D || b == 0x2E || b == 0x5E || b == 0x5F
+                || b == 0x60 || b == 0x7C || b == 0x7E
+            if !ok { return false }
+        }
+        return true
     }
 
-    // MARK: - Local Push Receiver (receives instant state snapshots from dsh-whale-pet Cordis plugin)
+    nonisolated private static func isValidHeaderValue(_ value: Substring) -> Bool {
+        for b in value.utf8 {
+            if b == 0x09 { continue } // HTAB allowed
+            if b < 0x20 || b == 0x7F { return false }
+        }
+        return true
+    }
+
+    // MARK: - Bounded Connection Tracking & Strict Push Receiver
+
+    private final class PushConnectionRegistry: @unchecked Sendable {
+        private let maxConnections: Int
+        private var active: [ObjectIdentifier: NWConnection] = [:]
+
+        init(maxConnections: Int) {
+            self.maxConnections = maxConnections
+        }
+
+        func tryRegister(_ conn: NWConnection) -> Bool {
+            guard active.count < maxConnections else { return false }
+            active[ObjectIdentifier(conn)] = conn
+            return true
+        }
+
+        func unregister(_ conn: NWConnection) {
+            active.removeValue(forKey: ObjectIdentifier(conn))
+        }
+
+        func cancelAll() {
+            let conns = Array(active.values)
+            active.removeAll()
+            for conn in conns {
+                conn.cancel()
+            }
+        }
+    }
 
     private final class ReadDeadlineBox: @unchecked Sendable {
         let item: DispatchWorkItem
@@ -86,15 +168,148 @@ final class DshBridge: ObservableObject {
         func cancel() { item.cancel() }
     }
 
+    private struct ParsedHeaders: Sendable {
+        let target: String
+        let expectedLength: Int
+        let bodyStartOffset: Int
+    }
+
+    private enum HeaderParseResult: Sendable {
+        case ok(ParsedHeaders)
+        case error(status: String, json: String)
+    }
+
+    nonisolated private func sendHTTPStatus(on connection: NWConnection, status: String, json: String) {
+        let http = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"
+        connection.send(content: http.data(using: .utf8), completion: .contentProcessed { [weak self] _ in
+            self?.connectionRegistry.unregister(connection)
+            connection.cancel()
+        })
+    }
+
+    nonisolated private func closeConnection(_ connection: NWConnection) {
+        connectionRegistry.unregister(connection)
+        connection.cancel()
+    }
+
+    nonisolated private func parseHeaders(_ headerBytes: Data, bodyStartOffset: Int) -> HeaderParseResult {
+        guard let headerStr = String(data: headerBytes, encoding: .utf8) else {
+            return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"invalid utf8 headers"}"#)
+        }
+        let rawLines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = rawLines.first, !requestLine.isEmpty else {
+            return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"missing request line"}"#)
+        }
+        if rawLines.contains(where: { $0.contains("\n") || $0.contains("\r") }) {
+            return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"malformed header line"}"#)
+        }
+
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3 else {
+            return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"malformed request line"}"#)
+        }
+        let method = String(parts[0])
+        let rawTarget = String(parts[1])
+        let version = String(parts[2])
+        guard version == "HTTP/1.1" || version == "HTTP/1.0" else {
+            return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"unsupported http version"}"#)
+        }
+        guard method == "POST" else {
+            return .error(status: "405 Method Not Allowed", json: #"{"ok":false,"error":"method not allowed"}"#)
+        }
+
+        var contentLength: Int? = nil
+        var hostHeader: String? = nil
+        var tokenHeader: String? = nil
+        var hasOriginOrFetchSite = false
+
+        for line in rawLines.dropFirst() {
+            guard let colonIdx = line.firstIndex(of: ":") else {
+                return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"malformed header"}"#)
+            }
+            let rawName = line[..<colonIdx]
+            let rawValue = line[line.index(after: colonIdx)...]
+            guard Self.isValidHeaderName(rawName), Self.isValidHeaderValue(rawValue) else {
+                return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"invalid header syntax"}"#)
+            }
+            let name = rawName.lowercased()
+            let value = rawValue.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+
+            switch name {
+            case "content-length":
+                guard contentLength == nil,
+                      !value.isEmpty,
+                      value.allSatisfy({ $0.isASCII && $0.isNumber }),
+                      let parsed = Int(value), parsed >= 0 else {
+                    return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"invalid content-length"}"#)
+                }
+                contentLength = parsed
+            case "transfer-encoding":
+                return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"transfer-encoding not allowed"}"#)
+            case "origin", "sec-fetch-site":
+                hasOriginOrFetchSite = true
+            case "host":
+                guard hostHeader == nil else {
+                    return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"duplicate host header"}"#)
+                }
+                hostHeader = value
+            case "x-whale-token":
+                guard tokenHeader == nil else {
+                    return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"duplicate token header"}"#)
+                }
+                tokenHeader = value
+            default:
+                break
+            }
+        }
+
+        guard let hostHeader, !hostHeader.isEmpty else {
+            return .error(status: "400 Bad Request", json: #"{"ok":false,"error":"missing host header"}"#)
+        }
+        if hasOriginOrFetchSite {
+            return .error(status: "403 Forbidden", json: #"{"ok":false,"error":"browser origin blocked"}"#)
+        }
+        if !Self.isAllowedLoopbackHost(hostHeader) {
+            return .error(status: "403 Forbidden", json: #"{"ok":false,"error":"non-loopback host rejected"}"#)
+        }
+        // Fail-closed token authentication (empty server token ALWAYS rejects)
+        guard !self.bridgeAuthToken.isEmpty,
+              let provided = tokenHeader,
+              Self.constantTimeEqual(provided, self.bridgeAuthToken) else {
+            return .error(status: "401 Unauthorized", json: #"{"ok":false,"error":"unauthorized"}"#)
+        }
+
+        let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawTarget
+        guard pathOnly == "/state" || pathOnly == "/shutdown" else {
+            return .error(status: "404 Not Found", json: #"{"ok":false,"error":"not found"}"#)
+        }
+
+        let expectedLength = contentLength ?? 0
+        if expectedLength > Self.maxBodyBytes {
+            return .error(status: "413 Payload Too Large", json: #"{"ok":false,"error":"payload too large"}"#)
+        }
+
+        return .ok(ParsedHeaders(target: pathOnly, expectedLength: expectedLength, bodyStartOffset: bodyStartOffset))
+    }
+
     func shutdown() {
-        flushCachedSessionsNow()
+        isShutDown = true
+        refreshTask?.cancel()
+        refreshTask = nil
         pollTimer?.invalidate()
         pollTimer = nil
         listener?.cancel()
         listener = nil
+        let registry = connectionRegistry
+        pushIOQueue.async {
+            registry.cancelAll()
+        }
+        localSession.invalidateAndCancel()
+        flushCachedSessionsNow()
     }
 
     private func startPushReceiver() {
+        guard !bridgeAuthToken.isEmpty else { return }
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
@@ -103,13 +318,30 @@ final class DshBridge: ObservableObject {
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
             let listener = try NWListener(using: params)
             let ioQueue = self.pushIOQueue
+            listener.stateUpdateHandler = { [weak self] state in
+                if case .failed(let err) = state {
+                    print("[DshBridge] Push listener failed: \(err)")
+                    Task { @MainActor [weak self] in
+                        self?.listener?.cancel()
+                        self?.listener = nil
+                    }
+                }
+            }
             listener.newConnectionHandler = { [weak self] connection in
-                connection.start(queue: ioQueue)
-                let deadline = ReadDeadlineBox(DispatchWorkItem {
+                guard let self else {
                     connection.cancel()
+                    return
+                }
+                guard self.connectionRegistry.tryRegister(connection) else {
+                    connection.cancel()
+                    return
+                }
+                connection.start(queue: ioQueue)
+                let deadline = ReadDeadlineBox(DispatchWorkItem { [weak self] in
+                    self?.closeConnection(connection)
                 })
                 ioQueue.asyncAfter(deadline: .now() + 5.0, execute: deadline.item)
-                self?.receiveHTTPRequest(on: connection, buffer: Data(), chunkCount: 0, readDeadline: deadline)
+                self.receiveHTTPRequest(on: connection, buffer: Data(), parsed: nil, chunkCount: 0, readDeadline: deadline)
             }
             listener.start(queue: ioQueue)
             self.listener = listener
@@ -121,174 +353,157 @@ final class DshBridge: ObservableObject {
     nonisolated private func receiveHTTPRequest(
         on connection: NWConnection,
         buffer: Data,
+        parsed: ParsedHeaders?,
         chunkCount: Int,
         readDeadline: ReadDeadlineBox
     ) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, error in
+        let maxReadLen: Int
+        if let parsed {
+            let bodyReceived = max(0, buffer.count - parsed.bodyStartOffset)
+            let remaining = max(1, parsed.expectedLength - bodyReceived)
+            maxReadLen = min(65_536, remaining)
+        } else {
+            let remainingHeaderBudget = max(1, (Self.maxHeaderBytes + 4) - buffer.count)
+            maxReadLen = min(65_536, remainingHeaderBudget)
+        }
+
+        connection.receive(minimumIncompleteLength: 1, maximumLength: maxReadLen) { [weak self] data, _, isComplete, error in
             guard let self else {
                 readDeadline.cancel()
                 connection.cancel()
                 return
             }
-            if (data == nil || data!.isEmpty) && !isComplete && error == nil {
+            if error != nil {
                 readDeadline.cancel()
-                connection.cancel()
+                self.closeConnection(connection)
                 return
             }
+            if (data == nil || data!.isEmpty) && !isComplete {
+                readDeadline.cancel()
+                self.closeConnection(connection)
+                return
+            }
+
             var accumulated = buffer
             if let data, !data.isEmpty {
                 accumulated.append(data)
             }
 
-            let sep = Data("\r\n\r\n".utf8)
-            var ready = isComplete || error != nil
-            var bodyData: Data? = nil
-
-            if let sepRange = accumulated.range(of: sep) {
-                let headerStr = String(data: accumulated[..<sepRange.lowerBound], encoding: .utf8) ?? ""
-                let rawLines = headerStr.components(separatedBy: "\r\n")
-                let requestLineParts = (rawLines.first ?? "").split(separator: " ", omittingEmptySubsequences: true)
-                let method = requestLineParts.first.map(String.init) ?? ""
-                if method != "POST" {
-                    readDeadline.cancel()
-                    Self.sendHTTPStatus(on: connection, status: "405 Method Not Allowed", json: #"{"ok":false,"error":"method not allowed"}"#)
-                    return
-                }
-                if rawLines.contains(where: { $0.contains("\n") || $0.contains("\r") }) {
-                    readDeadline.cancel()
-                    Self.sendHTTPStatus(on: connection, status: "400 Bad Request", json: #"{"ok":false,"error":"malformed header line"}"#)
-                    return
-                }
-
-                var contentLength: Int? = nil
-                var invalidFraming = false
-                var hasOriginOrFetchSite = false
-                var hostHeader: String? = nil
-                var duplicateHost = false
-                var tokenHeader: String? = nil
-
-                for line in rawLines.dropFirst() {
-                    let lower = line.lowercased()
-                    if lower.hasPrefix("content-length:") {
-                        if contentLength != nil { invalidFraming = true }
-                        let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                        if !raw.isEmpty, raw.allSatisfy(\.isASCII), raw.allSatisfy(\.isNumber), let parsed = Int(raw), parsed >= 0 {
-                            contentLength = parsed
-                        } else {
-                            invalidFraming = true
-                        }
-                    } else if lower.hasPrefix("transfer-encoding:") {
-                        invalidFraming = true
-                    } else if lower.hasPrefix("origin:") || lower.hasPrefix("sec-fetch-site:") {
-                        hasOriginOrFetchSite = true
-                    } else if lower.hasPrefix("host:") {
-                        if hostHeader != nil { duplicateHost = true }
-                        hostHeader = line.dropFirst("host:".count).trimmingCharacters(in: .whitespaces)
-                    } else if lower.hasPrefix("x-whale-token:") {
-                        tokenHeader = line.dropFirst("x-whale-token:".count).trimmingCharacters(in: .whitespaces)
-                    }
-                }
-
-                if invalidFraming || duplicateHost || hostHeader == nil {
-                    readDeadline.cancel()
-                    Self.sendHTTPStatus(on: connection, status: "400 Bad Request", json: #"{"ok":false,"error":"invalid http framing"}"#)
-                    return
-                }
-                let expectedLength = contentLength ?? 0
-                if expectedLength > 512_000 {
-                    readDeadline.cancel()
-                    Self.sendHTTPStatus(on: connection, status: "413 Payload Too Large", json: #"{"ok":false,"error":"payload too large"}"#)
-                    return
-                }
-                if hasOriginOrFetchSite {
-                    readDeadline.cancel()
-                    Self.sendHTTPStatus(on: connection, status: "403 Forbidden", json: #"{"ok":false,"error":"browser origin blocked"}"#)
-                    return
-                }
-                if let hostHeader, !Self.isAllowedLoopbackHost(hostHeader) {
-                    readDeadline.cancel()
-                    Self.sendHTTPStatus(on: connection, status: "403 Forbidden", json: #"{"ok":false,"error":"non-loopback host rejected"}"#)
-                    return
-                }
-                if !self.bridgeAuthToken.isEmpty {
-                    guard let provided = tokenHeader, Self.constantTimeEqual(provided, self.bridgeAuthToken) else {
+            var activeHeaders = parsed
+            if activeHeaders == nil {
+                let sep = Data("\r\n\r\n".utf8)
+                if let sepRange = accumulated.range(of: sep) {
+                    if sepRange.lowerBound > Self.maxHeaderBytes {
                         readDeadline.cancel()
-                        Self.sendHTTPStatus(on: connection, status: "401 Unauthorized", json: #"{"ok":false,"error":"unauthorized"}"#)
+                        self.sendHTTPStatus(on: connection, status: "431 Request Header Fields Too Large", json: #"{"ok":false,"error":"headers too large"}"#)
                         return
                     }
+                    switch self.parseHeaders(Data(accumulated[..<sepRange.lowerBound]), bodyStartOffset: sepRange.upperBound) {
+                    case .ok(let hdrs):
+                        activeHeaders = hdrs
+                    case .error(let status, let json):
+                        readDeadline.cancel()
+                        self.sendHTTPStatus(on: connection, status: status, json: json)
+                        return
+                    }
+                } else if accumulated.count > Self.maxHeaderBytes {
+                    readDeadline.cancel()
+                    self.sendHTTPStatus(on: connection, status: "431 Request Header Fields Too Large", json: #"{"ok":false,"error":"headers too large"}"#)
+                    return
+                } else if isComplete || chunkCount >= 64 {
+                    readDeadline.cancel()
+                    self.sendHTTPStatus(on: connection, status: "400 Bad Request", json: #"{"ok":false,"error":"incomplete headers"}"#)
+                    return
+                } else {
+                    self.receiveHTTPRequest(on: connection, buffer: accumulated, parsed: nil, chunkCount: chunkCount + 1, readDeadline: readDeadline)
+                    return
                 }
+            }
 
-                let bodySlice = accumulated[sepRange.upperBound...]
-                if bodySlice.count >= expectedLength {
-                    bodyData = expectedLength > 0 ? Data(bodySlice.prefix(expectedLength)) : Data()
-                    ready = true
-                }
-            } else if accumulated.count >= 65_536 {
+            guard let hdrs = activeHeaders else {
                 readDeadline.cancel()
-                Self.sendHTTPStatus(on: connection, status: "431 Request Header Fields Too Large", json: #"{"ok":false,"error":"headers too large"}"#)
+                self.closeConnection(connection)
                 return
             }
 
-            if !ready && accumulated.count < 512_000 && chunkCount < 64 {
-                self.receiveHTTPRequest(on: connection, buffer: accumulated, chunkCount: chunkCount + 1, readDeadline: readDeadline)
+            let bodyReceived = max(0, accumulated.count - hdrs.bodyStartOffset)
+            if bodyReceived < hdrs.expectedLength {
+                if isComplete || chunkCount >= 128 {
+                    readDeadline.cancel()
+                    self.sendHTTPStatus(on: connection, status: "400 Bad Request", json: #"{"ok":false,"error":"truncated body"}"#)
+                    return
+                }
+                self.receiveHTTPRequest(on: connection, buffer: accumulated, parsed: hdrs, chunkCount: chunkCount + 1, readDeadline: readDeadline)
                 return
             }
 
             readDeadline.cancel()
 
-            if accumulated.range(of: sep) == nil {
-                connection.cancel()
+            if hdrs.target == "/shutdown" {
+                self.sendHTTPStatus(on: connection, status: "200 OK", json: #"{"ok":true}"#)
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isShutDown else { return }
+                    self.onShutdownRequested?()
+                }
                 return
             }
 
-            Self.sendHTTPStatus(on: connection, status: "200 OK", json: #"{"ok":true}"#)
+            let bodySlice = accumulated[hdrs.bodyStartOffset..<(hdrs.bodyStartOffset + hdrs.expectedLength)]
+            guard !bodySlice.isEmpty,
+                  let snap = try? JSONDecoder().decode(DshBridgeSnapshot.self, from: Data(bodySlice)) else {
+                self.sendHTTPStatus(on: connection, status: "400 Bad Request", json: #"{"ok":false,"error":"invalid snapshot json"}"#)
+                return
+            }
 
-            if let bodyData, !bodyData.isEmpty,
-               let snap = try? JSONDecoder().decode(DshBridgeSnapshot.self, from: bodyData) {
-                Task { @MainActor in
-                    self.applyPluginSnapshot(snap)
-                }
+            self.sendHTTPStatus(on: connection, status: "200 OK", json: #"{"ok":true}"#)
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.applyPluginSnapshot(snap, isPush: true)
             }
         }
     }
 
-    // MARK: - True Adaptive One-Shot Backup Poll (zero empty 15s counter wakeups!)
+    // MARK: - True Adaptive One-Shot Backup Poll (Single-Flight + Push Deferral)
 
     func setPowerState(paused: Bool, lowPowerMode: Bool) {
+        let wasPaused = isPowerPaused
         guard isPowerPaused != paused || isLowPowerMode != lowPowerMode else { return }
         isPowerPaused = paused
         isLowPowerMode = lowPowerMode
         if paused {
             pollTimer?.invalidate()
             pollTimer = nil
-        } else {
-            scheduleNextPluginPoll(immediate: false)
+            refreshTask?.cancel()
+            refreshTask = nil
+        } else if !bridgeAuthToken.isEmpty && !isShutDown {
+            scheduleNextPluginPoll(immediate: wasPaused)
         }
     }
 
     private func startPollingPlugin() {
+        guard !bridgeAuthToken.isEmpty, !isShutDown else { return }
         scheduleNextPluginPoll(immediate: true)
     }
 
     private func scheduleNextPluginPoll(immediate: Bool) {
         pollTimer?.invalidate()
         pollTimer = nil
-        guard !isPowerPaused else { return }
+        guard !isPowerPaused, !isShutDown, !bridgeAuthToken.isEmpty else { return }
 
         if immediate {
             Task { @MainActor [weak self] in
-                guard let self, !self.isPowerPaused else { return }
+                guard let self, !self.isPowerPaused, !self.isShutDown else { return }
                 await self.refreshStateFromPlugin()
                 self.scheduleNextPluginPoll(immediate: false)
             }
             return
         }
 
-        // Plugin pushes live snapshots over :47830; quiet backup check (60s normal / 120s LPM; exponential backoff 15->30->60->120s when disconnected!)
+        // Plugin pushes live snapshots over :47830; quiet backup check (60s normal / 120s LPM; backoff 15->30->60->120s when disconnected)
         let interval: TimeInterval
         if !isConnectedToPlugin {
             let base: TimeInterval = isLowPowerMode ? 30.0 : 15.0
-            let factor = pow(2.0, Double(min(3, disconnectedStreak)))
+            let factor = pow(2.0, Double(min(3, max(0, disconnectedStreak - 1))))
             interval = min(120.0, base * factor)
         } else {
             interval = isLowPowerMode ? 120.0 : 60.0
@@ -296,7 +511,7 @@ final class DshBridge: ObservableObject {
 
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isPowerPaused else { return }
+                guard let self, !self.isPowerPaused, !self.isShutDown else { return }
                 await self.refreshStateFromPlugin()
                 self.scheduleNextPluginPoll(immediate: false)
             }
@@ -305,7 +520,15 @@ final class DshBridge: ObservableObject {
         pollTimer = timer
     }
 
-    private func authenticatedRequest(url: URL, method: String = "GET", timeout: TimeInterval = 3.0) -> URLRequest {
+    private func deferBackupPollIfConnected() {
+        guard isConnectedToPlugin, !isPowerPaused, !isShutDown, !bridgeAuthToken.isEmpty else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastPollDeferralAt) >= 15.0 else { return }
+        lastPollDeferralAt = now
+        scheduleNextPluginPoll(immediate: false)
+    }
+
+    private func authenticatedRequest(url: URL, method: String = "GET", timeout: TimeInterval = 4.5) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
@@ -315,44 +538,125 @@ final class DshBridge: ObservableObject {
         return req
     }
 
-    func refreshStateFromPlugin() async {
-        guard let url = URL(string: "http://127.0.0.1:\(bridgePort)/api/state") else { return }
-        let req = authenticatedRequest(url: url, method: "GET", timeout: 2.5)
-        do {
-            let (data, resp) = try await localSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let snap = try? JSONDecoder().decode(DshBridgeSnapshot.self, from: data) else {
-                if isConnectedToPlugin { isConnectedToPlugin = false }
-                disconnectedStreak = min(10, disconnectedStreak + 1)
-                return
+    private func markDisconnectedIfStale(since startedAt: Date) {
+        if let lastContactAt, lastContactAt >= startedAt {
+            return
+        }
+        disconnectedStreak = min(10, disconnectedStreak + 1)
+        if isConnectedToPlugin { isConnectedToPlugin = false }
+        if isClientBridgeConnected { isClientBridgeConnected = false }
+
+        let prunedApprovals = pendingApprovals.filter { $0.source != .dshPlugin }
+        if prunedApprovals != pendingApprovals {
+            pendingApprovals = prunedApprovals
+        }
+        var sessionsChanged = false
+        var updatedSessions = sessions
+        for i in updatedSessions.indices where !updatedSessions[i].id.hasPrefix("demo-") && updatedSessions[i].isWaitingApproval {
+            updatedSessions[i].isWaitingApproval = false
+            if updatedSessions[i].status == .waiting {
+                updatedSessions[i].status = .idle
             }
-            disconnectedStreak = 0
-            applyPluginSnapshot(snap)
-        } catch {
-            if isConnectedToPlugin { isConnectedToPlugin = false }
-            disconnectedStreak = min(10, disconnectedStreak + 1)
+            sessionsChanged = true
+        }
+        if sessionsChanged {
+            sessions = updatedSessions
         }
     }
 
-    private func applyPluginSnapshot(_ snap: DshBridgeSnapshot) {
+    func refreshStateFromPlugin() async {
+        guard !isShutDown, !bridgeAuthToken.isEmpty else { return }
+        if let existing = refreshTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self, !self.isShutDown else { return }
+            let startedAt = Date()
+            guard let url = URL(string: "http://127.0.0.1:\(self.bridgePort)/api/state") else { return }
+            let req = self.authenticatedRequest(url: url, method: "GET", timeout: 4.5)
+            do {
+                let (data, resp) = try await self.localSession.data(for: req)
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let snap = try? JSONDecoder().decode(DshBridgeSnapshot.self, from: data) else {
+                    self.markDisconnectedIfStale(since: startedAt)
+                    return
+                }
+                self.disconnectedStreak = 0
+                self.applyPluginSnapshot(snap, isPush: false)
+            } catch {
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                self.markDisconnectedIfStale(since: startedAt)
+            }
+        }
+        refreshTask = task
+        await task.value
+        if refreshTask == task {
+            refreshTask = nil
+        }
+    }
+
+    private func pruneExpiredApprovalTombstones(now: Date) {
+        recentlyResolvedApprovals = recentlyResolvedApprovals.filter { now.timeIntervalSince($0.value) < Self.approvalTombstoneTTL }
+    }
+
+    private func applyPluginSnapshot(_ snap: DshBridgeSnapshot, isPush: Bool) {
+        guard !isShutDown else { return }
+        let now = Date()
+        lastContactAt = now
+
         let nextConnected = snap.connected ?? true
-        if nextConnected { disconnectedStreak = 0 }
+        if nextConnected {
+            disconnectedStreak = 0
+        }
         if isConnectedToPlugin != nextConnected {
             isConnectedToPlugin = nextConnected
         }
-        if let cc = snap.clientConnected, isClientBridgeConnected != cc {
+        if !nextConnected {
+            if isClientBridgeConnected { isClientBridgeConnected = false }
+        } else if let cc = snap.clientConnected, isClientBridgeConnected != cc {
             isClientBridgeConnected = cc
         }
 
+        if isPush && nextConnected {
+            deferBackupPollIfConnected()
+        }
+
+        // Reject stale out-of-order snapshots (within 30s backward window; tolerates NTP clock step >30s)
+        if let ts = snap.timestamp, ts.isFinite {
+            if let prevTs = lastAppliedSnapshotTimestamp {
+                let delta = prevTs - ts
+                if delta > 0.0 && delta <= 30.0 {
+                    return
+                }
+                if !isPush && delta == 0.0 && snap.escalation == nil {
+                    return
+                }
+            }
+            lastAppliedSnapshotTimestamp = ts
+        }
+
+        pruneExpiredApprovalTombstones(now: now)
+
         if let wireSessions = snap.sessions {
+            let existingById = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
             let welcomeCards = sessions.filter { $0.isWelcomeCard }
             let demoCards = sessions.filter { $0.id.hasPrefix("demo-") }
             let prevIds = Set(sessions.map(\.id))
 
-            var mapped: [SessionActivity] = wireSessions.map { w in
+            var seenWireIds: Set<String> = []
+            var mapped: [SessionActivity] = []
+            for w in wireSessions {
+                guard !w.id.isEmpty, seenWireIds.insert(w.id).inserted else { continue }
                 let st = SessionStatus(rawValue: w.status ?? "idle") ?? .idle
-                let date = w.updatedAt.map { Date(timeIntervalSince1970: $0) } ?? Date()
-                return SessionActivity(
+                let date: Date
+                if let rawTs = w.updatedAt, rawTs.isFinite {
+                    date = Date(timeIntervalSince1970: rawTs)
+                } else {
+                    date = existingById[w.id]?.updatedAt ?? .distantPast
+                }
+                mapped.append(SessionActivity(
                     id: w.id,
                     title: w.title ?? "DeepSeek 会话",
                     subtitle: w.subtitle ?? "点击在 DeepSeek Harness 打开",
@@ -366,7 +670,7 @@ final class DshBridge: ObservableObject {
                     isWelcomeCard: false,
                     isWaitingApproval: w.isWaitingApproval ?? false,
                     hasCanonicalTitle: w.hasCanonicalTitle ?? false
-                )
+                ))
             }
 
             if !prevIds.isEmpty && mapped.contains(where: { !prevIds.contains($0.id) }) {
@@ -385,18 +689,33 @@ final class DshBridge: ObservableObject {
             if mapped.count > 14 {
                 mapped = Array(mapped.prefix(14))
             }
-            // Skip @Published mutation & JSON disk serialization when snapshot is identical!
             if sessions != mapped {
                 sessions = mapped
                 saveCachedSessions()
             }
         }
 
+        var firedApprovalArrival = false
         if let wireApprovals = snap.pendingApprovals {
+            let existingById = Dictionary(uniqueKeysWithValues: pendingApprovals.map { ($0.id, $0) })
             let existingDemo = pendingApprovals.filter { $0.source == .demo }
-            let existingIds = Set(pendingApprovals.map(\.id))
-            let newItems: [PendingApprovalRequest] = wireApprovals.map { a in
-                PendingApprovalRequest(
+            var seenBatchIds: Set<String> = []
+            var newItems: [PendingApprovalRequest] = []
+
+            for a in wireApprovals {
+                guard !a.id.isEmpty,
+                      !resolvingApprovalIds.contains(a.id),
+                      recentlyResolvedApprovals[a.id] == nil,
+                      seenBatchIds.insert(a.id).inserted else {
+                    continue
+                }
+                let created: Date
+                if let rawCreated = a.createdAt, rawCreated.isFinite {
+                    created = Date(timeIntervalSince1970: rawCreated)
+                } else {
+                    created = existingById[a.id]?.createdAt ?? .distantPast
+                }
+                newItems.append(PendingApprovalRequest(
                     id: a.id,
                     conversationId: a.conversationId,
                     conversationTitle: a.conversationTitle ?? "DeepSeek 任务",
@@ -404,26 +723,41 @@ final class DshBridge: ObservableObject {
                     actionBadgeZH: a.actionBadgeZH ?? "权限确认",
                     summary: a.summary ?? "等待用户确认",
                     detail: a.detail ?? a.summary ?? "等待用户确认",
-                    createdAt: a.createdAt.map { Date(timeIntervalSince1970: $0) } ?? Date(),
+                    createdAt: created,
                     source: .dshPlugin,
                     allowLabel: a.allowLabel ?? "允许本次",
                     denyLabel: a.denyLabel ?? "拒绝",
                     alwaysAllowLabel: a.alwaysAllowLabel
-                )
+                ))
+                if newItems.count >= Self.maxPendingApprovals { break }
             }
-            let combined = newItems + existingDemo
+
+            let filteredDemo = existingDemo.filter { !seenBatchIds.contains($0.id) }
+            let combined = newItems + filteredDemo
             if pendingApprovals != combined {
                 pendingApprovals = combined
             }
-            for item in newItems where !existingIds.contains(item.id) {
+            for item in newItems where !seenApprovalIds.contains(item.id) {
+                seenApprovalIds.insert(item.id)
+                firedApprovalArrival = true
                 onPendingApprovalArrived?(item)
+            }
+            // Keep seenApprovalIds bounded without forgetting active/tombstoned approvals
+            if seenApprovalIds.count > 256 {
+                let keep = Set(combined.map(\.id))
+                    .union(resolvingApprovalIds)
+                    .union(recentlyResolvedApprovals.keys)
+                seenApprovalIds = keep
             }
         }
 
         if let esc = snap.escalation,
            let st = SessionStatus(rawValue: esc.status),
            !(esc.sessionId.map { mutedSessionIds.contains($0) } ?? false) {
-            onStatusEscalation?(st, esc.title ?? "DeepSeek 任务")
+            // Suppress duplicate .waiting chime/alert when onPendingApprovalArrived already fired on this snapshot
+            if !(firedApprovalArrival && st == .waiting) {
+                onStatusEscalation?(st, esc.title ?? "DeepSeek 任务")
+            }
         }
     }
 
@@ -435,7 +769,7 @@ final class DshBridge: ObservableObject {
             return .failure(NSError(domain: "WhalePet", code: 400, userInfo: [NSLocalizedDescriptionKey: "请输入消息内容"]))
         }
 
-        if let url = URL(string: "http://127.0.0.1:\(bridgePort)/api/quick-chat") {
+        if !bridgeAuthToken.isEmpty, let url = URL(string: "http://127.0.0.1:\(bridgePort)/api/quick-chat") {
             var req = authenticatedRequest(url: url, method: "POST", timeout: 8.0)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let body: [String: Any] = [
@@ -445,15 +779,18 @@ final class DshBridge: ObservableObject {
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
             do {
                 let (data, resp) = try await localSession.data(for: req)
-                if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   (json["ok"] as? Bool) == true {
-                    let sid = (json["sessionId"] as? String) ?? "dsh-new"
-                    await refreshStateFromPlugin()
-                    return .success(sid)
-                } else if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let errMsg = json["error"] as? String {
-                    return .failure(NSError(domain: "WhalePet", code: 500, userInfo: [NSLocalizedDescriptionKey: errMsg]))
+                if let http = resp as? HTTPURLResponse {
+                    if (200..<300).contains(http.statusCode),
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       (json["ok"] as? Bool) == true {
+                        let sid = (json["sessionId"] as? String) ?? "dsh-new"
+                        await refreshStateFromPlugin()
+                        return .success(sid)
+                    } else if [400, 413, 422].contains(http.statusCode),
+                              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let errMsg = json["error"] as? String {
+                        return .failure(NSError(domain: "WhalePet", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: errMsg]))
+                    }
                 }
             } catch {
                 // Fall through to clipboard fallback if plugin host is temporarily unreachable
@@ -474,6 +811,13 @@ final class DshBridge: ObservableObject {
 
     // MARK: - Approval Resolution -> DeepSeek Harness Cordis Plugin
 
+    func clearDemoApprovals() {
+        let filtered = pendingApprovals.filter { $0.source != .demo }
+        if filtered != pendingApprovals {
+            pendingApprovals = filtered
+        }
+    }
+
     func resolveApproval(id: String, decision: String) {
         guard let idx = pendingApprovals.firstIndex(where: { $0.id == id }) else { return }
         // Keep unresolved approval card intact when user only clicks "View in main window"!
@@ -482,6 +826,7 @@ final class DshBridge: ObservableObject {
             openDeepSeekHarness(conversationId: req.conversationId, title: req.conversationTitle)
             return
         }
+        guard !resolvingApprovalIds.contains(id) else { return }
         let req = pendingApprovals.remove(at: idx)
 
         switch req.source {
@@ -493,13 +838,34 @@ final class DshBridge: ObservableObject {
             }
 
         case .dshPlugin:
-            Task {
-                guard let url = URL(string: "http://127.0.0.1:\(bridgePort)/api/approval") else { return }
-                var httpReq = authenticatedRequest(url: url, method: "POST", timeout: 4.0)
-                httpReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                httpReq.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "decision": decision])
-                _ = try? await localSession.data(for: httpReq)
-                await refreshStateFromPlugin()
+            resolvingApprovalIds.insert(id)
+            recentlyResolvedApprovals[id] = Date()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var postSucceededOrGone = false
+                defer {
+                    self.resolvingApprovalIds.remove(id)
+                    if postSucceededOrGone {
+                        self.recentlyResolvedApprovals[id] = Date()
+                    } else {
+                        self.recentlyResolvedApprovals.removeValue(forKey: id)
+                    }
+                }
+                if !self.bridgeAuthToken.isEmpty,
+                   let url = URL(string: "http://127.0.0.1:\(self.bridgePort)/api/approval") {
+                    var httpReq = self.authenticatedRequest(url: url, method: "POST", timeout: 4.0)
+                    httpReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    httpReq.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "decision": decision])
+                    if let (_, resp) = try? await self.localSession.data(for: httpReq),
+                       let http = resp as? HTTPURLResponse,
+                       (200..<300).contains(http.statusCode) || http.statusCode == 404 {
+                        postSucceededOrGone = true
+                    }
+                }
+                if !postSucceededOrGone {
+                    self.recentlyResolvedApprovals.removeValue(forKey: id)
+                }
+                await self.refreshStateFromPlugin()
             }
         }
     }
@@ -557,7 +923,8 @@ final class DshBridge: ObservableObject {
         //    directly by exact session ID — 100% zero Accessibility permission needed!
         guard let id = conversationId,
               !id.hasPrefix("welcome-"),
-              !id.hasPrefix("demo-") else {
+              !id.hasPrefix("demo-"),
+              !bridgeAuthToken.isEmpty else {
             return
         }
 
@@ -570,9 +937,7 @@ final class DshBridge: ObservableObject {
             req.httpMethod = "POST"
             req.timeoutInterval = 3.0
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if !token.isEmpty {
-                req.setValue(token, forHTTPHeaderField: "X-Whale-Token")
-            }
+            req.setValue(token, forHTTPHeaderField: "X-Whale-Token")
             req.httpBody = try? JSONSerialization.data(withJSONObject: [
                 "sessionId": id,
                 "skipOpen": true
@@ -696,14 +1061,16 @@ final class DshBridge: ObservableObject {
         guard let data = try? Data(contentsOf: Self.sessionsCacheURL),
               let cached = try? JSONDecoder().decode([SessionActivity].self, from: data) else { return }
         self.sessions = cached.filter { !$0.isWelcomeCard && !$0.id.hasPrefix("demo-") }
+        self.mutedSessionIds = Set(self.sessions.filter(\.isMuted).map(\.id))
         self.lastSavedSessionsData = data
     }
 
     private func saveCachedSessions() {
+        guard !isShutDown else { return }
         cacheSaveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, !self.isShutDown else { return }
                 self.cacheSaveWorkItem = nil
                 self.writeSessionsCache(asyncOnBackground: true)
             }
@@ -720,21 +1087,24 @@ final class DshBridge: ObservableObject {
 
     private func writeSessionsCache(asyncOnBackground: Bool) {
         let toSave = sessions.filter { !$0.isWelcomeCard && !$0.id.hasPrefix("demo-") }
-        guard let data = try? JSONEncoder().encode(toSave), data != lastSavedSessionsData else { return }
+        guard let data = try? JSONEncoder().encode(toSave) else {
+            if !asyncOnBackground { cacheIOQueue.sync {} }
+            return
+        }
+        if data == lastSavedSessionsData {
+            if !asyncOnBackground { cacheIOQueue.sync {} }
+            return
+        }
         lastSavedSessionsData = data
         let dir = PetSettings.settingsDirectory
         let target = Self.sessionsCacheURL
         let work: @Sendable () -> Void = {
-            let fm = FileManager.default
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            try? data.write(to: target, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            AtomicPrivateFile.write(data, to: target, directory: dir)
         }
         if asyncOnBackground {
             cacheIOQueue.async(execute: work)
         } else {
-            work()
+            cacheIOQueue.sync(execute: work)
         }
     }
 

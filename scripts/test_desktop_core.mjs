@@ -35,6 +35,7 @@ import {
   computeDragVelocity,
   stepThrowPhysics,
   checkEdgeStashPhysical,
+  stashedOriginPhysical,
   unstashTargetPhysical,
   defaultSpawnOriginPhysical,
   clampOriginPhysical,
@@ -145,6 +146,8 @@ test('toFiniteNumber rejects null, undefined, empty string, and booleans', () =>
   assert.ok(Number.isNaN(toFiniteNumber(null)));
   assert.ok(Number.isNaN(toFiniteNumber(undefined)));
   assert.ok(Number.isNaN(toFiniteNumber('')));
+  assert.ok(Number.isNaN(toFiniteNumber('   ')));
+  assert.ok(Number.isNaN(toFiniteNumber('\t\n')));
   assert.ok(Number.isNaN(toFiniteNumber(true)));
   assert.ok(Number.isNaN(toFiniteNumber(false)));
   assert.equal(toFiniteNumber(0), 0);
@@ -153,16 +156,23 @@ test('toFiniteNumber rejects null, undefined, empty string, and booleans', () =>
   const normalized = normalizeSettings({
     mascotWidthPx: null,
     glassTintOpacity: '',
-    positionsByDisplay: {
+    positionsByDisplay: Object.assign(Object.create(null), {
       a: { centerX: '', centerY: 10 },
+      ws: { centerX: '   ', centerY: 10 },
       b: { centerX: false, centerY: 10 },
       c: { centerX: null, centerY: 10 },
+      __proto__: { centerX: 1, centerY: 2 },
+      constructor: { centerX: 3, centerY: 4 },
+      prototype: { centerX: 5, centerY: 6 },
       ok: { centerX: 0, centerY: -120 },
-    },
+    }),
   });
   assert.equal(normalized.mascotWidthPx, DEFAULT_SETTINGS.mascotWidthPx);
   assert.equal(normalized.glassTintOpacity, DEFAULT_SETTINGS.glassTintOpacity);
   assert.deepEqual(normalized.positionsByDisplay, { ok: { centerX: 0, centerY: -120 } });
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized.positionsByDisplay, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized.positionsByDisplay, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized.positionsByDisplay, 'prototype'), false);
 });
 
 // --- Sprite Timing & Direction Math ---
@@ -478,6 +488,57 @@ test('stepThrowPhysics applies exponential decay pow(0.0022, dt), 0.42 wall boun
 
   const slow = stepThrowPhysics({ x: bounds.minX + 200, y: bounds.minY + 200, vx: 20, vy: 0, elapsed: 0.1 }, 0.016, monitor1x, s, true);
   assert.equal(slow.done, true);
+
+  // Moving INWARD from a boundary must NOT bounce back into the wall.
+  const inwardFromRight = stepThrowPhysics(
+    { x: bounds.maxX, y: bounds.minY + 100, vx: -400, vy: 0, elapsed: 0.05 },
+    0.016,
+    monitor1x,
+    s,
+    true,
+  );
+  assert.ok(inwardFromRight.vx < 0, `expected negative inward vx, got ${inwardFromRight.vx}`);
+  assert.ok(inwardFromRight.x < bounds.maxX, 'expected inward motion away from maxX');
+});
+
+test('dual-monitor interior seam blocks accidental stash while outer edges & stashedOriginPhysical work', () => {
+  const s = normalizeSettings({ mascotWidthPx: 112 });
+  const anchor1x = mascotRectInCanvas(s, true);
+  const allMonitors = [monitor1x, monitor15x];
+
+  // Right edge of monitor1x borders monitor15x (x=1920) -> interior seam must NOT stash!
+  const seamRightOrigin = {
+    x: monitor1x.full.x + monitor1x.full.width - (anchor1x.left + anchor1x.width) + 60,
+    y: 500,
+  };
+  assert.equal(checkEdgeStashPhysical(seamRightOrigin, monitor1x, s, true, allMonitors), null);
+
+  // Left edge of monitor15x overlaps monitor1x in Y (0..1080): at y=50, mascotCenterY=735.5 -> interior seam must NOT stash!
+  const seamLeftOrigin15 = {
+    x: monitor15x.full.x - anchor1x.left * 1.5 - 60 * 1.5,
+    y: 50,
+  };
+  assert.equal(checkEdgeStashPhysical(seamLeftOrigin15, monitor15x, s, true, allMonitors), null);
+
+  // Below monitor1x's bottom edge (y=500 -> mascotCenterY=1185.5 > 1080) -> open outer edge MUST stash!
+  const openBelowSeam15 = {
+    x: monitor15x.full.x - anchor1x.left * 1.5 - 60 * 1.5,
+    y: 500,
+  };
+  assert.equal(checkEdgeStashPhysical(openBelowSeam15, monitor15x, s, true, allMonitors)?.edge, 'left');
+
+  // Outer left edge of monitor1x has NO neighbor -> MUST stash!
+  const outerLeftOrigin = {
+    x: monitor1x.full.x - anchor1x.left - 60,
+    y: 500,
+  };
+  const stashed = checkEdgeStashPhysical(outerLeftOrigin, monitor1x, s, true, allMonitors);
+  assert.equal(stashed?.edge, 'left');
+
+  // stashedOriginPhysical reproduces exact stashed X and clamps Y to panel bounds.
+  const recomputed = stashedOriginPhysical({ x: 0, y: 500 }, 'left', monitor1x, s, true);
+  assert.equal(recomputed.x, stashed.x);
+  assert.ok(Number.isFinite(recomputed.y));
 });
 
 test('edge stash, unstash, and default spawn respect physical coordinates and pureMiniMode', () => {
