@@ -230,7 +230,7 @@ try {
     assert.equal(resolvePinnedSha256('1.1.0', 'whale-pet-win32-x64.exe', { releases: data.releases }), null)
   })
 
-  await runTest('shipped lib/release-checksums.json pins official v1.1.0 and v1.1.1 Windows x64/arm64 SHA-256 digests', () => {
+  await runTest('shipped lib/release-checksums.json pins official v1.1.0, v1.1.1 and v1.1.2 Windows x64/arm64 SHA-256 digests', () => {
     assert.equal(
       resolvePinnedSha256('1.1.0', 'whale-pet-win32-x64.exe'),
       '55065f77cbce654a9556abe066c7bd9f8c4dc8ec029dc59164e92b8b4cca7274',
@@ -246,6 +246,14 @@ try {
     assert.equal(
       resolvePinnedSha256('1.1.1', 'whale-pet-win32-arm64.exe'),
       '3fed3fb2e54c9f5506299de0cd795fa01534c77a867000315e91c2a1c13798f2',
+    )
+    assert.equal(
+      resolvePinnedSha256('1.1.2', 'whale-pet-win32-x64.exe'),
+      'da02167da1b4dead0a8fcc55bc67739f70ea611e83574e9a6d4175273aeceaae',
+    )
+    assert.equal(
+      resolvePinnedSha256('1.1.2', 'whale-pet-win32-arm64.exe'),
+      '85a9e2662f11c42d64c86a213ad1473e83d3bc5baf7cf404b43da2b6127720ec',
     )
   })
 
