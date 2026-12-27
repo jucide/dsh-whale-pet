@@ -44,7 +44,7 @@
 - **校验信任根**：若插件包内 `lib/release-checksums.json` 已固定当前版本的 SHA-256，则强制以包内哈希为唯一信任根；否则仅从官方 GitHub Release 下载 `SHA256SUMS.txt` 进行核验。每次从缓存启动时都会重新校验文件完整性。
 - **网络代理与环境变量**：
   - 自动遵循标准 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 环境变量；
-  - `DSH_WHALE_PET_RELEASE_BASE_URL`：自定义下载基址（必须使用 **HTTPS 且指向公网 IP**，拒绝明文 HTTP 或 RFC1918 等私网/局域网地址）。默认仍只信任包内固定哈希或官方 Release 的 `SHA256SUMS.txt`；若需在完全隔离的内网部署，请改用下方离线缓存目录（`DSH_WHALE_PET_CACHE_DIR` / `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.0\`）；
+  - `DSH_WHALE_PET_RELEASE_BASE_URL`：自定义下载基址（必须使用 **HTTPS 且指向公网 IP**，拒绝明文 HTTP 或 RFC1918 等私网/局域网地址）。默认仍只信任包内固定哈希或官方 Release 的 `SHA256SUMS.txt`；若需在完全隔离的内网部署，请改用下方离线缓存目录（`DSH_WHALE_PET_CACHE_DIR` / `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.1\`）；
   - `DSH_WHALE_PET_TRUST_MIRROR_CHECKSUMS=1`：仅在公网自定义 HTTPS 镜像无法访问 GitHub 时显式开启，用于信任镜像站提供的 `SHA256SUMS.txt`；
   - 其他常用可选环境变量：`DSH_WHALE_PET_CACHE_DIR`（自定义二进制缓存根目录）、`DSH_WHALE_PET_PORT`（插件桥接端口，默认 `47829`）、`DSH_WHALE_PET_PUSH_PORT`（本地推送端口，默认 `47830`）、`DSH_WHALE_PET_NO_GUI=1`（无头模式，仅启动桥接不拉起桌面宠物窗口）。
 
@@ -54,7 +54,7 @@
 2. **仅 Windows 离线环境需额外步骤**：从同一 Release 页面下载对应二进制资产（若当前版本的哈希尚未内置于 `lib/release-checksums.json`，还需一并下载 `SHA256SUMS.txt` 或 `<assetName>.sha256`）：
    - Windows x64：`whale-pet-win32-x64.exe`
    - Windows ARM64：`whale-pet-win32-arm64.exe`（若无则下载 `whale-pet-win32-x64.exe`）
-   将 **二进制文件**（以及可选的 `SHA256SUMS.txt` / `<assetName>.sha256`）放入离线缓存目录 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.0\`（如已设置 `DSH_WHALE_PET_CACHE_DIR` 则为该目录下的 `v1.1.0\`）。启动时插件会核对 SHA-256 并直接复用本地缓存，无需联网。
+   将 **二进制文件**（以及可选的 `SHA256SUMS.txt` / `<assetName>.sha256`）放入离线缓存目录 `%USERPROFILE%\.dsh\whale-pet\bin\v1.1.1\`（如已设置 `DSH_WHALE_PET_CACHE_DIR` 则为该目录下的 `v1.1.1\`）。启动时插件会核对 SHA-256 并直接复用本地缓存，无需联网。
 3. 打开 **DeepSeek Harness** → **插件** → **添加插件** → 填入解压后的本地目录绝对路径 → 点击 **安装**。
 
 ### 更新插件
@@ -92,7 +92,7 @@ DeepSeek Harness 的第三方插件不会自动覆盖升级；后续更新新版
 `dsh-whale-pet` 为开源项目，Windows 可执行文件由公开透明的 **GitHub Actions** 工作流自动编译并发布，暂未购买付费 EV/OV 代码签名证书，因此首次运行可能触发 Windows SmartScreen 的未知发布者提示。
 插件在下载与启动时已强制校验 **SHA-256 哈希**（比对包内固定校验表或官方 Release 的 `SHA256SUMS.txt`）。你也可以自行用 PowerShell 核对文件哈希与 Release 中的 `SHA256SUMS.txt` 是否一致：
 ```powershell
-Get-FileHash "$env:USERPROFILE\.dsh\whale-pet\bin\v1.1.0\whale-pet-win32-x64.exe" -Algorithm SHA256
+Get-FileHash "$env:USERPROFILE\.dsh\whale-pet\bin\v1.1.1\whale-pet-win32-x64.exe" -Algorithm SHA256
 ```
 确认一致后，在提示框中点击 **「更多信息」→「仍要运行」** 即可。
 

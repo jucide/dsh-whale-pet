@@ -95,8 +95,8 @@ check('package.json declares dsh.bundle.patch', pkg?.dsh?.bundle?.patch === './c
 check('package.json declares dsh.client & ./client export', pkg?.exports?.['./client'] === './lib/client.js' && pkg?.dsh?.client?.platform === 'web')
 check('lib/client.js exists & calls uiWorkspace.openSession', existsSync(join(ROOT, 'lib', 'client.js')) && readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8').includes('openSession'))
 check('package.json declares icon assets/logo.svg', pkg?.icon === 'assets/logo.svg')
-check('package.json supports darwin/win32 (no linux) & arm64/x64 at v1.1.0',
-  pkg?.version === '1.1.0' &&
+check('package.json supports darwin/win32 (no linux) & arm64/x64 at v1.1.1',
+  pkg?.version === '1.1.1' &&
   Array.isArray(pkg?.os) && pkg.os.length === 2 &&
   pkg.os.includes('darwin') && pkg.os.includes('win32') && !pkg.os.includes('linux') &&
   Array.isArray(pkg?.cpu) && pkg.cpu.includes('arm64') && pkg.cpu.includes('x64') &&
