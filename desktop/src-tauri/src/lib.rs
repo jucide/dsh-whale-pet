@@ -218,7 +218,7 @@ fn monitors_topology_signature(p: &MonitorsPayload) -> String {
     );
     for m in &p.monitors {
         sig.push_str(&format!(
-            "{}:{},{}x{}:{},{},{}x{}@{:.4};",
+            "{}:{},{},{}x{}:{},{},{}x{}@{:.4};",
             m.id,
             m.full.x,
             m.full.y,
@@ -227,6 +227,7 @@ fn monitors_topology_signature(p: &MonitorsPayload) -> String {
             m.work_area.x,
             m.work_area.y,
             m.work_area.width,
+            m.work_area.height,
             m.scale_factor
         ));
     }
@@ -1454,8 +1455,10 @@ pub fn run(config: RuntimeConfig) {
                             let should_check = monitor_emit_state
                                 .lock()
                                 .ok()
-                                .map(|(last, _)| {
-                                    last.map(|t| t.elapsed() >= Duration::from_millis(250))
+                                .map(|guard| {
+                                    guard
+                                        .0
+                                        .map(|t| t.elapsed() >= Duration::from_millis(250))
                                         .unwrap_or(true)
                                 })
                                 .unwrap_or(false);
